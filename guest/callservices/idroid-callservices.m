@@ -429,6 +429,28 @@ static void dump_protocol_matching(const char* name, const char* const* needles,
   free(opt);
 }
 
+static const char* pid_name(int pid, char buf[256]) {
+  buf[0] = '\0';
+  if (pid <= 0) {
+    snprintf(buf, 256, "pid=%d", pid);
+    return buf;
+  }
+  typedef int (*ProcPidPathFn)(int, void*, uint32_t);
+  static ProcPidPathFn fn;
+  static int resolved;
+  if (!resolved) {
+    resolved = 1;
+    fn = (ProcPidPathFn)dlsym(RTLD_DEFAULT, "proc_pidpath");
+  }
+  if (fn && fn(pid, buf, 255) > 0) {
+    buf[255] = '\0';
+    const char* slash = strrchr(buf, '/');
+    return slash ? slash + 1 : buf;
+  }
+  snprintf(buf, 256, "pid=%d", pid);
+  return buf;
+}
+
 static void introspect_telephony_utilities(void) {
   void* handle = dlopen(kTelephonyUtilitiesPath, RTLD_NOW);
   audit_log("dlopen TelephonyUtilities: %s%s", handle ? "ok" : "failed: ",
@@ -438,6 +460,7 @@ static void introspect_telephony_utilities(void) {
     "TUCallCapabilitiesState",
     "TUCallCapabilitiesXPCClient",
     "TUCallProviderManagerXPCClient",
+    "TUCallCenterXPCClient",
     "TUCallServicesInterface",
     "TUCallServicesClient",
     "TUProxyCall",
@@ -445,6 +468,8 @@ static void introspect_telephony_utilities(void) {
     "TUHandle",
     "TUAnswerRequest",
     "TUCallDisplayContext",
+    "TUCallModel",
+    "SBSRemoteAlertDefinition",
   };
   for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
     Class c = NSClassFromString([NSString stringWithUTF8String:classes[i]]);
@@ -458,28 +483,30 @@ static void introspect_telephony_utilities(void) {
       audit_log("TUStringForCallStatus(%d) = %s", st, s ? s.UTF8String : "<nil>");
     }
   }
-  dump_matching_class_methods("TUCallServicesInterface", "interface");
-  dump_matching_instance_methods("TUHandle", "init");
-  dump_matching_instance_methods("TUAnswerRequest", "unique");
-  dump_matching_instance_methods("TUProxyCall", "init");
-  dump_matching_instance_methods("TUProxyCall", "setCallStatus");
-  dump_matching_instance_methods("TUProxyCall", "setOutgoing");
-  dump_matching_instance_methods("TUProxyCall", "setCallerName");
-  dump_matching_instance_methods("TUProxyCall", "setDisplayContext");
-  dump_matching_instance_methods("TUProxyCall", "setHasSent");
-  dump_matching_instance_methods("TUProxyCall", "setDisconnected");
-  dump_matching_instance_methods("TUProxyCall", "setEnded");
-  dump_matching_instance_methods("TUProxyCall", "setCallUUID");
+  StatusStrFn svc_str = (StatusStrFn)dlsym(RTLD_DEFAULT, "TUStringForCallService");
+  if (svc_str) {
+    for (int sv = 0; sv <= 4; ++sv) {
+      NSString* s = svc_str(sv);
+      audit_log("TUStringForCallService(%d) = %s", sv, s ? s.UTF8String : "<nil>");
+    }
+  }
+  dump_matching_class_methods("TUCallServicesInterface", "");
+  dump_matching_class_methods("TUCallCenterXPCClient", "");
+  dump_matching_class_methods("TUCallServicesXPCClient", "");
+  dump_matching_class_methods("TURouteControllerXPCClient", "interface");
+  dump_matching_instance_methods("TUCallDisplayContext", "init");
+  dump_matching_instance_methods("TUCallDisplayContext", "setName");
+  dump_matching_instance_methods("TUCallDisplayContext", "setLabel");
+  dump_matching_instance_methods("TUProxyCall", "setService");
+  dump_matching_instance_methods("TUProxyCall", "setSupports");
+  dump_matching_instance_methods("TUProxyCall", "setOriginat");
+  dump_matching_instance_methods("TUProxyCall", "setModel");
+  dump_matching_instance_methods("TUProxyCall", "setIs");
+  dump_matching_instance_methods("TUProxyCall", "setRemote");
+  dump_protocol_methods("TUCallCenterXPCServer");
   dump_protocol_methods("TUCallServicesXPCClient");
   dump_protocol_methods("TUCallCenterXPCClient");
-  static const char* const kServerNeedles[] = {"answer", "decline", "reject", "disconnect", "screen"};
-  dump_protocol_matching("TUCallServicesXPCServer", kServerNeedles,
-                         sizeof(kServerNeedles) / sizeof(kServerNeedles[0]));
-  dump_protocol_matching("TUCallCenterXPCServer", kServerNeedles,
-                         sizeof(kServerNeedles) / sizeof(kServerNeedles[0]));
-  dump_protocol_recursive_depth(NSProtocolFromString(@"TUCallServicesXPCClient"), 0);
   dump_protocol_methods("TURouteControllerActions");
-  dump_protocol_methods("TUAudioDeviceControllerActions");
 }
 
 static BOOL protocol_has_selector_depth(Protocol* proto, SEL sel, int depth) {
@@ -728,6 +755,7 @@ static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status
       return nil;
     }
     call_void_int(call, "setCallStatus:", tu_status);
+    call_void_int(call, "setService:", 1);  // TUCallServiceTelephony
     id use_provider = provider ?: g_telephony_provider;
     if (use_provider) call_void_1(call, "setProvider:", use_provider);
     if (handle) call_void_1(call, "setHandle:", handle);
@@ -736,6 +764,7 @@ static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status
     call_void_bool(call, "setHostedOnCurrentDevice:", YES);
     call_void_bool(call, "setHostOnCurrentDevice:", YES);
     call_void_bool(call, "setEndpointOnCurrentDevice:", YES);
+    call_void_bool(call, "setSupportsAudioOnly:", YES);
     call_void_bool(call, "setWantsHoldMusic:", NO);
     if (is_incoming && caller_name && caller_name.length > 0) {
       call_void_1(call, "setCallerNameFromNetwork:", caller_name);
@@ -1542,8 +1571,10 @@ static id build_call_capabilities_state(void) {
 - (BOOL)listener:(id)listener shouldAcceptNewConnection:(id)conn {
   (void)listener;
   int pid = call_int_0(conn, "processIdentifier");
-  audit_log("nsxpc %s accepted conn=%p pid=%d",
-            self.serviceName.UTF8String, (__bridge void*)conn, pid);
+  char pname[256];
+  const char* pn = pid_name(pid, pname);
+  audit_log("nsxpc %s accepted conn=%p pid=%d (%s)",
+            self.serviceName.UTF8String, (__bridge void*)conn, pid, pn);
   if (!self.exportedInterface || !self.exportedObject) {
     audit_log("nsxpc %s missing exported interface/object", self.serviceName.UTF8String);
     return NO;
@@ -1662,6 +1693,7 @@ int main(void) {
       anon_del.serviceName = @"anonymous-callstate";
       anon_del.exportedInterface = state_iface;
       anon_del.exportedObject = state_server;
+      anon_del.remoteInterface = g_client_iface;
       call_void_1(anon_listener, "setDelegate:", anon_del);
       call_void_0(anon_listener, "resume");
       g_anon_endpoint = call_id_0(anon_listener, "endpoint");
