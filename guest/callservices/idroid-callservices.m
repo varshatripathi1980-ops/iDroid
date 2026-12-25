@@ -76,6 +76,7 @@ static id g_active_provider;
 static int g_active_tu_status;
 static char g_active_number[kCallNumberBytes];
 static NSMutableArray* g_client_connections;
+static NSMutableArray* g_server_connections;
 
 static NSMutableArray* g_retained;
 static id g_anon_endpoint;
@@ -165,6 +166,61 @@ static void call_void_int(id target, const char* sel_name, int arg) {
   if (![target respondsToSelector:sel]) return;
   void (*fn)(id, SEL, int) = (void (*)(id, SEL, int))objc_msgSend;
   fn(target, sel, arg);
+}
+
+static int call_int_0(id target, const char* sel_name) {
+  if (!target) return 0;
+  SEL sel = sel_registerName(sel_name);
+  if (![target respondsToSelector:sel]) return 0;
+  int (*fn)(id, SEL) = (int (*)(id, SEL))objc_msgSend;
+  return fn(target, sel);
+}
+
+static void call_set_classes(id iface, NSSet* classes, const char* sel_name, NSUInteger arg_idx, BOOL of_reply) {
+  if (!iface || !classes || classes.count == 0) return;
+  SEL set_sel = sel_registerName("setClasses:forSelector:argumentIndex:ofReply:");
+  if (![iface respondsToSelector:set_sel]) return;
+  SEL target_sel = sel_registerName(sel_name);
+  void (*fn)(id, SEL, id, SEL, NSUInteger, BOOL) =
+      (void (*)(id, SEL, id, SEL, NSUInteger, BOOL))objc_msgSend;
+  @try {
+    fn(iface, set_sel, classes, target_sel, arg_idx, of_reply);
+  } @catch (NSException* ex) {
+    audit_log("setClasses(%s, arg=%lu) threw %s: %s", sel_name, (unsigned long)arg_idx,
+              ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+  }
+}
+
+static void add_class_if_present(NSMutableSet* set, const char* name) {
+  Class cls = NSClassFromString([NSString stringWithUTF8String:name]);
+  if (cls) [set addObject:cls];
+}
+
+static void configure_client_interface(id iface) {
+  if (!iface) return;
+  NSMutableSet* call_classes = [NSMutableSet set];
+  const char* call_names[] = {
+    "NSArray", "NSMutableArray", "NSSet", "NSMutableSet", "NSDictionary", "NSMutableDictionary",
+    "NSString", "NSNumber", "NSUUID", "NSDate", "NSData", "NSError", "NSURL",
+    "TUCall", "TUProxyCall", "TUCallProvider", "TUHandle", "TUCallDisplayContext",
+    "TUDialRequest", "TUCallModel", "TUSenderIdentity", "TUConversationParticipant",
+  };
+  for (size_t i = 0; i < sizeof(call_names) / sizeof(call_names[0]); ++i)
+    add_class_if_present(call_classes, call_names[i]);
+  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 0, NO);
+  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 1, NO);
+  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 0, NO);
+  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 1, NO);
+
+  NSMutableSet* route_classes = [NSMutableSet set];
+  const char* route_names[] = {
+    "NSDictionary", "NSMutableDictionary", "NSArray", "NSSet", "NSString", "NSNumber", "TURoute",
+  };
+  for (size_t i = 0; i < sizeof(route_names) / sizeof(route_names[0]); ++i)
+    add_class_if_present(route_classes, route_names[i]);
+  call_set_classes(iface, route_classes, "handleLocalRoutesByUniqueIdentifierUpdated:", 0, NO);
+  audit_log("configured client interface classes (call=%lu route=%lu)",
+            (unsigned long)call_classes.count, (unsigned long)route_classes.count);
 }
 
 static id call_id_0(id target, const char* sel_name) {
@@ -338,6 +394,7 @@ static void introspect_telephony_utilities(void) {
   dump_matching_instance_methods("TUProxyCall", "init");
   dump_matching_instance_methods("TUProxyCall", "setCallStatus");
   dump_protocol_methods("TUCallServicesXPCClient");
+  dump_protocol_methods("TUCallCenterXPCClient");
   dump_protocol_recursive_depth(NSProtocolFromString(@"TUCallServicesXPCClient"), 0);
   dump_protocol_methods("TURouteControllerActions");
   dump_protocol_methods("TUAudioDeviceControllerActions");
@@ -607,11 +664,42 @@ static int map_tu_status(uint16_t call_state) {
   }
 }
 
+static void notify_routes_updated(void) {
+  NSDictionary* routes = g_routes_by_id;
+  if (!routes || routes.count == 0) return;
+  NSArray* server_conns = nil;
+  NSArray* anon_conns = nil;
+  pthread_mutex_lock(&g_state_lock);
+  if (g_server_connections.count > 0) server_conns = [g_server_connections copy];
+  if (g_client_connections.count > 0) anon_conns = [g_client_connections copy];
+  pthread_mutex_unlock(&g_state_lock);
+  SEL sel_routes = sel_registerName("handleLocalRoutesByUniqueIdentifierUpdated:");
+  if (!protocol_has_selector(g_client_proto, sel_routes)) return;
+  NSArray* groups[] = {server_conns ?: @[], anon_conns ?: @[]};
+  const char* tags[] = {"server-conn", "anon-conn"};
+  for (int g = 0; g < 2; ++g) {
+    for (id conn in groups[g]) {
+      @try {
+        int pid = call_int_0(conn, "processIdentifier");
+        id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
+          audit_log("route callback %s pid=%d error: %s", tags[g], pid, safe_desc(err).UTF8String);
+        });
+        if (!proxy) continue;
+        call_void_1(proxy, "handleLocalRoutesByUniqueIdentifierUpdated:", routes);
+      } @catch (NSException* ex) {
+        audit_log("route callback %s threw %s: %s", tags[g],
+                  ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+      }
+    }
+  }
+}
+
 static void notify_clients_state(uint16_t call_state) {
   if (call_state == 3) return;  // ignore ringing; scope is outgoing-only
   BOOL terminal = (call_state == kStateDisconnected || call_state == kStateFailed);
   int tu_status = map_tu_status(call_state);
-  NSArray* conns = nil;
+  NSArray* server_conns = nil;
+  NSArray* anon_conns = nil;
   NSString* uuid = nil;
   id handle = nil;
   id provider = nil;
@@ -629,13 +717,16 @@ static void notify_clients_state(uint16_t call_state) {
     g_active_tu_status = 0;
     g_active_number[0] = '\0';
   }
-  if (g_client_connections.count > 0) conns = [g_client_connections copy];
+  if (g_server_connections.count > 0) server_conns = [g_server_connections copy];
+  if (g_client_connections.count > 0) anon_conns = [g_client_connections copy];
   pthread_mutex_unlock(&g_state_lock);
 
-  audit_log("state -> %s (%u) tu_status=%d uuid=%s clients=%lu",
+  audit_log("state -> %s (%u) tu_status=%d uuid=%s server_conns=%lu anon_conns=%lu",
             state_name(call_state), (unsigned)call_state, tu_status,
-            uuid ? uuid.UTF8String : "<none>", (unsigned long)conns.count);
-  if (!conns || conns.count == 0 || !had_active || tu_status == 0) return;
+            uuid ? uuid.UTF8String : "<none>",
+            (unsigned long)server_conns.count, (unsigned long)anon_conns.count);
+  if (!had_active || tu_status == 0) return;
+  if ((!server_conns || server_conns.count == 0) && (!anon_conns || anon_conns.count == 0)) return;
 
   id proxy_call = build_proxy_call(uuid, handle, provider, tu_status);
   NSArray* current_calls = terminal ? @[] : (proxy_call ? @[proxy_call] : nil);
@@ -654,29 +745,34 @@ static void notify_clients_state(uint16_t call_state) {
     return;
   }
 
-  for (id conn in conns) {
-    @try {
-      id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
-        audit_log("client callback proxy error: %s", safe_desc(err).UTF8String);
-      });
-      if (!proxy) continue;
-      if (has_changed_reply) {
-        void (*fn)(id, SEL, id, id, void (^)(void)) =
-            (void (*)(id, SEL, id, id, void (^)(void)))objc_msgSend;
-        fn(proxy, sel_changed_reply, current_calls, disconnected_call, ^{});
-        audit_log("client callback sent handleCurrentCallsChanged:callDisconnected:reply: (count=%lu disc=%d)",
-                  (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
-      } else if (has_changed) {
-        call_void_2(proxy, "handleCurrentCallsChanged:callDisconnected:", current_calls, disconnected_call);
-        audit_log("client callback sent handleCurrentCallsChanged:callDisconnected: (count=%lu disc=%d)",
-                  (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
-      } else if (has_reset && terminal) {
-        call_void_1(proxy, "resetWithState:", @[]);
-        audit_log("client callback sent resetWithState:");
+  NSArray* groups[] = {server_conns ?: @[], anon_conns ?: @[]};
+  const char* tags[] = {"server-conn", "anon-conn"};
+  for (int g = 0; g < 2; ++g) {
+    for (id conn in groups[g]) {
+      @try {
+        int pid = call_int_0(conn, "processIdentifier");
+        id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
+          audit_log("callback %s pid=%d proxy error: %s", tags[g], pid, safe_desc(err).UTF8String);
+        });
+        if (!proxy) continue;
+        if (has_changed_reply) {
+          void (*fn)(id, SEL, id, id, void (^)(void)) =
+              (void (*)(id, SEL, id, id, void (^)(void)))objc_msgSend;
+          fn(proxy, sel_changed_reply, current_calls, disconnected_call, ^{});
+          audit_log("callback %s pid=%d sent handleCurrentCallsChanged:reply: (count=%lu disc=%d)",
+                    tags[g], pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
+        } else if (has_changed) {
+          call_void_2(proxy, "handleCurrentCallsChanged:callDisconnected:", current_calls, disconnected_call);
+          audit_log("callback %s pid=%d sent handleCurrentCallsChanged: (count=%lu disc=%d)",
+                    tags[g], pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
+        } else if (has_reset && terminal) {
+          call_void_1(proxy, "resetWithState:", @[]);
+          audit_log("callback %s pid=%d sent resetWithState:", tags[g], pid);
+        }
+      } @catch (NSException* ex) {
+        audit_log("callback %s threw %s: %s", tags[g],
+                  ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
       }
-    } @catch (NSException* ex) {
-      audit_log("client callback threw %s: %s",
-                ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
     }
   }
 }
@@ -696,10 +792,10 @@ static void register_client_endpoint(id endpoint) {
       pthread_mutex_lock(&g_state_lock);
       if (strong_conn) [g_client_connections removeObject:strong_conn];
       pthread_mutex_unlock(&g_state_lock);
-      audit_log("client callback conn=%p invalidated", (__bridge void*)strong_conn);
+      audit_log("anon-conn=%p invalidated", (__bridge void*)strong_conn);
     });
     call_void_1(conn, "setInterruptionHandler:", ^{
-      audit_log("client callback conn interrupted");
+      audit_log("anon-conn=%p interrupted", (__bridge void*)weak_conn);
     });
     pthread_mutex_lock(&g_state_lock);
     if (!g_client_connections) g_client_connections = [NSMutableArray new];
@@ -707,7 +803,8 @@ static void register_client_endpoint(id endpoint) {
     unsigned long count = (unsigned long)g_client_connections.count;
     pthread_mutex_unlock(&g_state_lock);
     call_void_0(conn, "resume");
-    audit_log("client callback conn=%p registered (total=%lu)", (__bridge void*)conn, count);
+    audit_log("anon-conn=%p pid=%d registered (total=%lu)",
+              (__bridge void*)conn, call_int_0(conn, "processIdentifier"), count);
   } @catch (NSException* ex) {
     audit_log("client endpoint threw %s: %s",
               ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
@@ -1046,6 +1143,7 @@ static NSDictionary* build_local_routes(void) {
   audit_log("pickRoute id=%s speaker=%d",
             uniqueIdentifier ? uniqueIdentifier.UTF8String : "<nil>", speaker ? 1 : 0);
   send_call_cmd(kKindSpeaker, num, speaker ? 1 : 0, &err);
+  dispatch_async(dispatch_get_main_queue(), ^{ notify_routes_updated(); });
 }
 
 - (void)pickRouteWithUniqueIdentifier:(NSString*)uniqueIdentifier
@@ -1235,13 +1333,17 @@ static id build_call_capabilities_state(void) {
 @property(nonatomic, copy) NSString* serviceName;
 @property(nonatomic, strong) id exportedInterface;
 @property(nonatomic, strong) id exportedObject;
+@property(nonatomic, strong) id remoteInterface;
+@property(nonatomic, assign) BOOL trackServerConnection;
 @end
 
 @implementation IDroidListenerDelegate
 
 - (BOOL)listener:(id)listener shouldAcceptNewConnection:(id)conn {
   (void)listener;
-  audit_log("nsxpc %s accepted conn=%p", self.serviceName.UTF8String, (__bridge void*)conn);
+  int pid = call_int_0(conn, "processIdentifier");
+  audit_log("nsxpc %s accepted conn=%p pid=%d",
+            self.serviceName.UTF8String, (__bridge void*)conn, pid);
   if (!self.exportedInterface || !self.exportedObject) {
     audit_log("nsxpc %s missing exported interface/object", self.serviceName.UTF8String);
     return NO;
@@ -1249,13 +1351,28 @@ static id build_call_capabilities_state(void) {
   @try {
     call_void_1(conn, "setExportedInterface:", self.exportedInterface);
     call_void_1(conn, "setExportedObject:", self.exportedObject);
+    if (self.remoteInterface) call_void_1(conn, "setRemoteObjectInterface:", self.remoteInterface);
+    BOOL track = self.trackServerConnection;
+    __weak id weak_conn = conn;
+    if (track) {
+      pthread_mutex_lock(&g_state_lock);
+      if (!g_server_connections) g_server_connections = [NSMutableArray new];
+      [g_server_connections addObject:conn];
+      pthread_mutex_unlock(&g_state_lock);
+    }
     NSString* svc = self.serviceName;
     void* conn_ptr = (__bridge void*)conn;
     call_void_1(conn, "setInterruptionHandler:", ^{
-      audit_log("nsxpc %s conn=%p interrupted", svc.UTF8String, conn_ptr);
+      audit_log("nsxpc %s conn=%p pid=%d interrupted", svc.UTF8String, conn_ptr, pid);
     });
     call_void_1(conn, "setInvalidationHandler:", ^{
-      audit_log("nsxpc %s conn=%p invalidated", svc.UTF8String, conn_ptr);
+      if (track) {
+        id strong_conn = weak_conn;
+        pthread_mutex_lock(&g_state_lock);
+        if (strong_conn) [g_server_connections removeObject:strong_conn];
+        pthread_mutex_unlock(&g_state_lock);
+      }
+      audit_log("nsxpc %s conn=%p pid=%d invalidated", svc.UTF8String, conn_ptr, pid);
     });
     call_void_0(conn, "resume");
     return YES;
@@ -1268,7 +1385,8 @@ static id build_call_capabilities_state(void) {
 
 @end
 
-static void start_nsxpc_service(NSString* name, id exported_interface, id exported_object) {
+static void start_nsxpc_service(NSString* name, id exported_interface, id exported_object,
+                                id remote_interface, BOOL track_server_conn) {
   id listener = alloc_init_with_obj(g_xpc_listener_cls, "initWithMachServiceName:", name);
   if (!listener) {
     audit_log("nsxpc cannot create listener for %s", name.UTF8String);
@@ -1278,6 +1396,8 @@ static void start_nsxpc_service(NSString* name, id exported_interface, id export
   delegate.serviceName = name;
   delegate.exportedInterface = exported_interface;
   delegate.exportedObject = exported_object;
+  delegate.remoteInterface = remote_interface;
+  delegate.trackServerConnection = track_server_conn;
   call_void_1(listener, "setDelegate:", delegate);
   call_void_0(listener, "resume");
   retain_obj(delegate);
@@ -1319,6 +1439,7 @@ int main(void) {
     g_client_iface = find_interface(
         g_client_proto, kClientIfaceCandidates,
         sizeof(kClientIfaceCandidates) / sizeof(kClientIfaceCandidates[0]));
+    configure_client_interface(g_client_iface);
     retain_obj(g_client_iface);
 
     id anon_listener = call_id_0(g_xpc_listener_cls, "anonymousListener");
@@ -1351,7 +1472,7 @@ int main(void) {
     }
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller",
-                        state_iface, state_server);
+                        state_iface, state_server, g_client_iface, YES);
 
     IDroidCallProviderServer* provider_server = [IDroidCallProviderServer new];
     Protocol* provider_proto = NSProtocolFromString(@"TUCallProviderManagerXPCServer");
@@ -1370,7 +1491,7 @@ int main(void) {
         sizeof(kProviderIfaceCandidates) / sizeof(kProviderIfaceCandidates[0]));
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager",
-                        provider_iface, provider_server);
+                        provider_iface, provider_server, nil, NO);
 
     IDroidCallCapabilitiesServer* caps_server = [IDroidCallCapabilitiesServer new];
     Protocol* caps_proto = NSProtocolFromString(@"TUCallCapabilitiesXPCServer");
@@ -1388,7 +1509,7 @@ int main(void) {
         sizeof(kCapsIfaceCandidates) / sizeof(kCapsIfaceCandidates[0]));
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callcapabilities",
-                        caps_iface, caps_server);
+                        caps_iface, caps_server, nil, NO);
 
     pthread_t state_tid;
     int err = pthread_create(&state_tid, NULL, call_state_thread, NULL);
