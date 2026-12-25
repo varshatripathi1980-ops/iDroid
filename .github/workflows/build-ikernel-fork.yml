@@ -30,8 +30,8 @@ jobs:
       - name: Run callbridge host test
         run: |
           mkdir -p build/host-test
-          c++ -std=c++20 -O1 -Wall -Wextra -Ikernel -pthread \
-            tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/log.cpp \
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
             -o build/host-test/callbridgetest
           ./build/host-test/callbridgetest
       - name: Build Android arm64 ikernel
