@@ -11,7 +11,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +32,6 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: idroid-callservices-arm64e
+          name: idroid-callservices-arm64e-${{ matrix.runner }}
           path: build/guest-callservices/idroid-callservices
           if-no-files-found: error
-# retry 2
