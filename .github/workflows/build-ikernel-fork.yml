@@ -14,6 +14,19 @@ env:
   NDK_VERSION: 29.0.14206865
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run callbridge host test
+        run: |
+          mkdir -p build/host-test
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
+            -o build/host-test/callbridgetest
+          ./build/host-test/callbridgetest
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -27,13 +40,6 @@ jobs:
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
-      - name: Run callbridge host test
-        run: |
-          mkdir -p build/host-test
-          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-            tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
-            -o build/host-test/callbridgetest
-          ./build/host-test/callbridgetest
       - name: Build Android arm64 ikernel
         run: |
           scripts/build.sh
