@@ -212,6 +212,11 @@ bool serve_torch(const char* path);
 void torch_before_fork();
 void torch_after_fork(bool child);
 
+// Serves the cellular call-control link from the first process (kernel/callbridge.h).
+bool serve_call(const char* path);
+void call_before_fork();
+void call_after_fork(bool child);
+
 // Serves the Wi-Fi link from the first process. Live Wi-Fi state goes to kernel/wifi.h.
 bool serve_wifi(const char* path);
 void serve_wifi_client(int fd);

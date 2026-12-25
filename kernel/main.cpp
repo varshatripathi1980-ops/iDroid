@@ -20,6 +20,7 @@
 #include "battery.h"
 #include "bluetooth.h"
 #include "bluetooth_audio.h"
+#include "callbridge.h"
 #include "cellular.h"
 #include "cpu_topo.h"
 #include "darwin.h"
@@ -119,6 +120,7 @@ int main(int argc, char** argv) {
   const char* fold_volume = nullptr;
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
+  const char* call_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
   bool sileo_enabled = false;
@@ -197,6 +199,7 @@ int main(int argc, char** argv) {
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
+    else if (!strcmp(argv[i], "--call-socket") && i + 1 < argc) call_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
              i + 6 < argc) {
@@ -372,6 +375,7 @@ int main(int argc, char** argv) {
   sensors::init();  // the same for location fixes
   wifi::init();
   torch::init();  // before the first fork: shared torch state and requests
+  callbridge::init();  // before the first fork: shared call-control queue and state
   if (wifi_socket) wifi::enable();
   // Start host link listeners before the rest of kernel setup so Android providers
   // connect and send their initial reports while IOKit, IPC, GPU, and VM initialize.
@@ -379,6 +383,7 @@ int main(int argc, char** argv) {
   if (wait_battery) battery::enable();
   const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  if (call_socket && identity::phone()) hostlink::serve_call(call_socket);
   iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.

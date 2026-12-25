@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "callbridge.h"
 #include "cellular.h"
 #include "identity.h"
 #include "sensors.h"
@@ -1139,6 +1140,146 @@ void* torch_main(void*) {
   return nullptr;
 }
 
+// ---- the call bridge ----
+
+std::mutex g_call_fds_lock;
+int g_call_listener = -1;
+int g_call_client = -1;
+int g_call_wake = -1;
+uint32_t g_call_watch_start_gen = 0;
+std::atomic<bool> g_call_stop{false};
+
+void* call_cmd_watch(void* arg) {
+  const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  auto* gen = callbridge::cmd_generation();
+  uint32_t seen = g_call_watch_start_gen;
+  while (!g_call_stop.load(std::memory_order_acquire)) {
+    const uint32_t now = gen->load(std::memory_order_acquire);
+    if (now != seen) {
+      seen = now;
+      const uint64_t one = 1;
+      ssize_t w = write(wake, &one, sizeof one);
+      if (w < 0 && errno == EBADF) break;
+      continue;
+    }
+    shm::wait(gen, seen, -1);
+  }
+  return nullptr;
+}
+
+void* call_main(void*) {
+  const int ls = g_call_listener;
+  const int wake = g_call_wake;
+  const uint32_t uid = static_cast<uint32_t>(getuid());
+  int client = -1;
+  uint8_t rec[sizeof(callbridge::Frame)] = {};
+  size_t have = 0;
+
+  auto drop_client = [&] {
+    if (client < 0) return;
+    {
+      std::lock_guard<std::mutex> hold(g_call_fds_lock);
+      close(client);
+      if (g_call_client == client) g_call_client = -1;
+      client = -1;
+    }
+    have = 0;
+    callbridge::set_connected(false);
+    callbridge::report_disconnect();
+  };
+
+  auto drain_commands = [&] {
+    while (client >= 0) {
+      callbridge::Frame cmd{};
+      if (!callbridge::pop_command(&cmd)) break;
+      if (!write_all(client, &cmd, sizeof cmd)) {
+        drop_client();
+        break;
+      }
+    }
+  };
+
+  while (true) {
+    const int polled_client = client;
+    pollfd fds[3] = {{ls, POLLIN, 0},
+                     {wake, POLLIN, 0},
+                     {polled_client, POLLIN, 0}};
+    if (poll(fds, 3, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & POLLIN) {
+      int fd = -1;
+      {
+        std::lock_guard<std::mutex> hold(g_call_fds_lock);
+        fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+          if (errno != EINTR && errno != EAGAIN) break;
+        } else {
+          ucred peer{};
+          socklen_t len = sizeof peer;
+          if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
+            timeval tv{2, 0};
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            if (client >= 0) close(client);
+            client = fd;
+            g_call_client = fd;
+            have = 0;
+          } else {
+            close(fd);
+            fd = -1;
+          }
+        }
+      }
+      if (fd >= 0) {
+        callbridge::set_connected(true);
+        drain_commands();
+      }
+    }
+    if (fds[1].revents & POLLIN) {
+      uint64_t val = 0;
+      while (read(wake, &val, sizeof val) > 0) {}
+      drain_commands();
+    }
+    if (polled_client >= 0 && client == polled_client &&
+        (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      while (client >= 0) {
+        ssize_t r = recv(client, rec + have, sizeof rec - have, MSG_DONTWAIT);
+        if (r == 0) {
+          drop_client();
+          break;
+        }
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+          drop_client();
+          break;
+        }
+        have += static_cast<size_t>(r);
+        if (have < sizeof rec) continue;
+        have = 0;
+        callbridge::Frame st{};
+        memcpy(&st, rec, sizeof st);
+        if (!callbridge::valid_state(st)) {
+          logf("ikernel: call link: invalid state frame from client, dropping");
+          drop_client();
+          break;
+        }
+        callbridge::report_state(st);
+      }
+    }
+  }
+  drop_client();
+  callbridge::set_enabled(false);
+  g_call_stop.store(true, std::memory_order_release);
+  callbridge::wake_cmd_watchers();
+  std::lock_guard<std::mutex> hold(g_call_fds_lock);
+  close(ls);
+  close(wake);
+  g_call_listener = g_call_wake = -1;
+  return nullptr;
+}
+
 // Binds and listens on a Unix stream socket in the app's private directory, cleaning up
 // any stale socket left by a dead ikernel under an advisory lock.
 int listen_unix(const char* path, const char* name, int backlog) {
@@ -1912,6 +2053,66 @@ void torch_after_fork(bool child) {
     g_torch_client = g_torch_listener = g_torch_wake = g_torch_owner_pidfd = -1;
   }
   g_torch_fds_lock.unlock();
+}
+
+bool serve_call(const char* path) {
+  if (!callbridge::cmd_generation()) return false;
+  int fd = listen_unix(path, "call");
+  if (fd < 0) return false;
+  int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (wake < 0) {
+    logf("ikernel: call link: cannot create eventfd: errno %d", errno);
+    close(fd);
+    unlink(path);
+    return false;
+  }
+  g_call_stop.store(false, std::memory_order_release);
+  g_call_watch_start_gen = callbridge::cmd_generation()->load(std::memory_order_acquire);
+  g_call_listener = fd;
+  g_call_wake = wake;
+  pthread_t wt;
+  int err = create_host_thread(&wt, nullptr, call_cmd_watch, reinterpret_cast<void*>(static_cast<intptr_t>(wake)));
+  if (err != 0) {
+    logf("ikernel: call link: cannot start watcher: errno %d", err);
+    close(wake);
+    close(fd);
+    g_call_listener = g_call_wake = -1;
+    unlink(path);
+    return false;
+  }
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  err = create_host_thread(&t, &attr, call_main, nullptr);
+  pthread_attr_destroy(&attr);
+  if (err != 0) {
+    logf("ikernel: call link: cannot start listener: errno %d", err);
+    g_call_stop.store(true, std::memory_order_release);
+    callbridge::wake_cmd_watchers();
+    pthread_join(wt, nullptr);
+    close(wake);
+    close(fd);
+    g_call_listener = g_call_wake = -1;
+    unlink(path);
+    return false;
+  }
+  callbridge::set_enabled(true);
+  pthread_detach(wt);
+  logf("ikernel: call link on %s", path);
+  return true;
+}
+
+void call_before_fork() { g_call_fds_lock.lock(); }
+
+void call_after_fork(bool child) {
+  if (child) {
+    if (g_call_client >= 0) close(g_call_client);
+    if (g_call_listener >= 0) close(g_call_listener);
+    if (g_call_wake >= 0) close(g_call_wake);
+    g_call_client = g_call_listener = g_call_wake = -1;
+  }
+  g_call_fds_lock.unlock();
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }

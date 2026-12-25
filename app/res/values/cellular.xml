@@ -4,4 +4,8 @@
     <string name="cellular_status_detail">Shows this phone’s signal, carrier and network type in iOS’s status bar. Display only. Turning it on takes effect the next time iOS starts.</string>
     <string name="cellular_status_revoked">On, permission missing. Tap to turn off.</string>
     <string name="cellular_status_denied">Allow the Phone permission for iDroid in Android settings, then return here and turn on Mobile signal.</string>
+    <string name="call_bridge">Phone call bridge</string>
+    <string name="call_bridge_detail">Lets iOS Phone place, end, mute, and route outgoing cellular calls through Android Telecom. FaceTime stays off. Turning it on takes effect the next time iOS starts.</string>
+    <string name="call_bridge_revoked">On, call permissions missing. Tap to turn off.</string>
+    <string name="call_bridge_denied">Allow Phone and Call permissions for iDroid in Android settings, then return here and turn on Phone call bridge.</string>
 </resources>

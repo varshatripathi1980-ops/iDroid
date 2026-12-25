@@ -41,6 +41,7 @@ EXPECTED_HOST_ORDER = [
     "fileporttest",
     "sensorstest",
     "cellulartest",
+    "callbridgetest",
     "msgtest",
     "psettest",
     "memobjtest",

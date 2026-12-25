@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "bluetooth.h"
+#include "callbridge.h"
 #include "cellular.h"
 #include "commpage.h"
 #include "cpu_topo.h"
@@ -422,6 +423,50 @@ Sys motion_value(const uint64_t* a) {
 
 constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr int kCellularOid = 0x1ff8;
+constexpr char kCallName[] = "net.idroid.call";
+constexpr int kCallOid = 0x1ff7;
+constexpr char kCallStateName[] = "net.idroid.call.state";
+constexpr int kCallStateOid = 0x1ff6;
+
+// net.idroid.call: write-only authenticated call command channel (kernel/callbridge.h) for
+// guest/callservices, on an iPhone and for root only when --call-socket is active.
+Sys call_cmd_value(const uint64_t* a) {
+  if (!identity::phone() || !callbridge::enabled()) return Sys::fail(d::ENOENT_);
+  if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
+  if (a[2] != 0) return Sys::fail(d::EINVAL_);
+  if (a[5] != sizeof(callbridge::Frame)) return Sys::fail(d::EINVAL_);
+  callbridge::Frame frame{};
+  if (!copy_in(&frame, a[4], sizeof frame)) return Sys::fail(d::EFAULT_);
+  switch (callbridge::submit(frame)) {
+    case callbridge::SubmitResult::kOk: return Sys::ok();
+    case callbridge::SubmitResult::kDisabled: return Sys::fail(d::ENOENT_);
+    case callbridge::SubmitResult::kDisconnected: return Sys::fail(d::ENODEV_);
+    case callbridge::SubmitResult::kInvalid: return Sys::fail(d::EINVAL_);
+    case callbridge::SubmitResult::kBusy: return Sys::fail(d::EAGAIN_);
+  }
+  return Sys::fail(d::EINVAL_);
+}
+
+// net.idroid.call.state: waits up to 30s for the next call state frame from Android.
+// newp: u32 seen generation (0: any). oldp: { u32 generation; u32 reserved; Frame frame; }.
+Sys call_state_value(const uint64_t* a) {
+  struct {
+    uint32_t generation;
+    uint32_t reserved;
+    callbridge::Frame frame;
+  } v{};
+  static_assert(sizeof v == 104);
+  if (!identity::phone() || !callbridge::enabled()) return Sys::fail(d::ENOENT_);
+  if (proc::cred().euid != 0) return Sys::fail(d::EPERM_);
+  uint32_t seen = 0;
+  uint64_t size = 0;
+  if (a[5] != sizeof seen) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&seen, a[4], sizeof seen) || !copy_in(&size, a[3], sizeof size))
+    return Sys::fail(d::EFAULT_);
+  if (size != sizeof v) return Sys::fail(d::EINVAL_);
+  if (!callbridge::wait_state(seen, 30000, &v.frame, &v.generation)) return Sys::fail(d::EAGAIN_);
+  return copy_out(a[2], &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 
 // net.idroid.cellular: the phone's SIM cards (kernel/cellular.h) for guest/cellular, on an
 // iPhone and for root only. The new value is the number of the report the caller has (u32,
@@ -797,6 +842,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
       return reply_oid(&kCellularOid, sizeof kCellularOid);
+    if (nl == sizeof(kCallName) - 1 && !memcmp(nm, kCallName, nl))
+      return reply_oid(&kCallOid, sizeof kCallOid);
+    if (nl == sizeof(kCallStateName) - 1 && !memcmp(nm, kCallStateName, nl))
+      return reply_oid(&kCallStateOid, sizeof kCallStateOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
@@ -841,6 +890,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
   if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
+  if (n == 1 && name[0] == kCallOid) return call_cmd_value(a);
+  if (n == 1 && name[0] == kCallStateOid) return call_state_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
@@ -894,6 +945,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
   if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
+  if (a[1] == sizeof(kCallName) - 1 && !memcmp(nm, kCallName, a[1])) return call_cmd_value(a);
+  if (a[1] == sizeof(kCallStateName) - 1 && !memcmp(nm, kCallStateName, a[1])) return call_state_value(a);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))

@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted;
+    private boolean micEnabled, cellularGranted, callBridgeGranted;
     private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -174,7 +174,8 @@ public final class SettingsActivity extends Activity {
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this)
+                || callBridgeGranted != CallLink.granted(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -549,6 +550,10 @@ public final class SettingsActivity extends Activity {
         } else if (request == CellularLink.REQUEST) {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
+        } else if (request == CallLink.REQUEST) {
+            if (CallLink.granted(this)) CallLink.toggle(this, true);
+            else permissionDenied(permissions, R.string.call_bridge, R.string.call_bridge_denied);
             render();
         }
     }
@@ -1287,6 +1292,11 @@ public final class SettingsActivity extends Activity {
                         "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            if (CallLink.supported(this)) {
+                indexSetting(R.string.call_bridge,
+                        "call dialer phone telecom callkit mute speaker 电话 拨号 通话 扬声器 静音", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
             if (Build.VERSION.SDK_INT >= 37) {
                 indexSetting(R.string.net_lan,
                         "local network permission lan 局域网 本地网络 权限", Page.HARDWARE,
@@ -1925,6 +1935,17 @@ public final class SettingsActivity extends Activity {
                             : R.string.cellular_status_detail), optedIn,
                     (button, checked) -> {
                         CellularLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+        }
+        callBridgeGranted = CallLink.granted(this);
+        if (CallLink.supported(this)) {
+            boolean optedIn = CallLink.optedIn(this);
+            ui.switchRow(g, getString(R.string.call_bridge),
+                    getString(optedIn && !callBridgeGranted ? R.string.call_bridge_revoked
+                            : R.string.call_bridge_detail), optedIn,
+                    (button, checked) -> {
+                        CallLink.toggle(this, checked);
                         button.post(this::render);
                     });
         }
