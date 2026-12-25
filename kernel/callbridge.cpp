@@ -76,7 +76,8 @@ bool valid(const Frame& f) {
 bool valid_command(const Frame& f) {
   if (!valid(f)) return false;
   const auto kind = static_cast<Kind>(f.kind);
-  if (kind != Kind::kDial && kind != Kind::kHangup && kind != Kind::kMute && kind != Kind::kSpeaker)
+  if (kind != Kind::kDial && kind != Kind::kAnswer && kind != Kind::kReject &&
+      kind != Kind::kHangup && kind != Kind::kMute && kind != Kind::kSpeaker)
     return false;
   return valid_number(f.number, kind == Kind::kDial);
 }

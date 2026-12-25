@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // CallKit / callservicesd NSXPC server for iDroid (iOS 27.2.1, 24B156).
-// Bridges native Phone outgoing cellular call controls (dial, mute, speaker, hang up) to
+// Bridges native Phone cellular call controls (dial, answer, reject, mute, speaker, hang up) to
 // ikernel's authenticated call bridge (sysctl net.idroid.call / net.idroid.call.state ->
-// --call-socket -> Android CallLink.java -> TelecomManager/AudioManager) and returns call
-// state transitions to registered iOS clients. FaceTime/video remains disabled.
+// --call-socket -> Android CallLink.java -> IdroidInCallService/Telecom) and returns call
+// state transitions (including incoming ringing calls for native UI and Dynamic Island) to
+// registered iOS clients. FaceTime/video remains disabled.
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -27,12 +28,15 @@ enum {
   kCallVersion = 1,
   kCallNumberBytes = 64,
   kKindDial = 1,
+  kKindAnswer = 2,
+  kKindReject = 3,
   kKindHangup = 4,
   kKindMute = 5,
   kKindSpeaker = 6,
   kKindState = 100,
   kStateConnecting = 1,
   kStateDialing = 2,
+  kStateRinging = 3,
   kStateActive = 4,
   kStateHolding = 5,
   kStateDisconnected = 6,
@@ -71,6 +75,9 @@ static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_session;
 static uint64_t g_seq;
 static NSString* g_active_call_uuid;
+static uint64_t g_active_call_session;
+static BOOL g_active_is_incoming;
+static BOOL g_active_ringing;
 static id g_active_handle;
 static id g_active_provider;
 static int g_active_tu_status;
@@ -160,6 +167,17 @@ static id alloc_init_with_obj_bool(Class cls, const char* init_name, id arg1, BO
                                        (__bridge void*)arg1, arg2);
 }
 
+static id alloc_init_with_int_obj(Class cls, const char* init_name, long arg1, id arg2) {
+  if (!cls) return nil;
+  SEL sel = sel_registerName(init_name);
+  id allocated = [cls alloc];
+  if (!allocated) return nil;
+  if (![allocated respondsToSelector:sel]) return nil;
+  void* (*init_fn)(void*, SEL, long, void*) = (void* (*)(void*, SEL, long, void*))objc_msgSend;
+  return (__bridge_transfer id)init_fn((__bridge_retained void*)allocated, sel,
+                                       arg1, (__bridge void*)arg2);
+}
+
 static void call_void_int(id target, const char* sel_name, int arg) {
   if (!target) return;
   SEL sel = sel_registerName(sel_name);
@@ -196,6 +214,9 @@ static void add_class_if_present(NSMutableSet* set, const char* name) {
   if (cls) [set addObject:cls];
 }
 
+static void dump_protocol_methods(const char* name);
+static BOOL protocol_has_selector(Protocol* proto, SEL sel);
+
 static void configure_client_interface(id iface) {
   if (!iface) return;
   NSMutableSet* call_classes = [NSMutableSet set];
@@ -207,10 +228,14 @@ static void configure_client_interface(id iface) {
   };
   for (size_t i = 0; i < sizeof(call_names) / sizeof(call_names[0]); ++i)
     add_class_if_present(call_classes, call_names[i]);
-  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 0, NO);
-  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 1, NO);
-  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 0, NO);
-  call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 1, NO);
+  if (protocol_has_selector(g_client_proto, sel_registerName("handleCurrentCallsChanged:callDisconnected:"))) {
+    call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 0, NO);
+    call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:", 1, NO);
+  }
+  if (protocol_has_selector(g_client_proto, sel_registerName("handleCurrentCallsChanged:callDisconnected:reply:"))) {
+    call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 0, NO);
+    call_set_classes(iface, call_classes, "handleCurrentCallsChanged:callDisconnected:reply:", 1, NO);
+  }
 
   NSMutableSet* route_classes = [NSMutableSet set];
   const char* route_names[] = {
@@ -370,6 +395,40 @@ static void dump_protocol_recursive_depth(Protocol* proto, int depth) {
   free(list);
 }
 
+static void dump_protocol_matching(const char* name, const char* const* needles, size_t n) {
+  Protocol* proto = NSProtocolFromString([NSString stringWithUTF8String:name]);
+  if (!proto) {
+    audit_log("introspect protocol %s: <missing>", name);
+    return;
+  }
+  unsigned int req_count = 0, opt_count = 0;
+  struct objc_method_description* req =
+      protocol_copyMethodDescriptionList(proto, YES, YES, &req_count);
+  struct objc_method_description* opt =
+      protocol_copyMethodDescriptionList(proto, NO, YES, &opt_count);
+  audit_log("introspect protocol %s matching: req=%u opt=%u", name, req_count, opt_count);
+  for (unsigned int i = 0; i < req_count; ++i) {
+    const char* s = sel_getName(req[i].name);
+    for (size_t k = 0; k < n; ++k) {
+      if (strcasestr(s, needles[k])) {
+        audit_log("  [req] %s | %s", s, req[i].types ?: "");
+        break;
+      }
+    }
+  }
+  for (unsigned int i = 0; i < opt_count; ++i) {
+    const char* s = sel_getName(opt[i].name);
+    for (size_t k = 0; k < n; ++k) {
+      if (strcasestr(s, needles[k])) {
+        audit_log("  [opt] %s | %s", s, opt[i].types ?: "");
+        break;
+      }
+    }
+  }
+  free(req);
+  free(opt);
+}
+
 static void introspect_telephony_utilities(void) {
   void* handle = dlopen(kTelephonyUtilitiesPath, RTLD_NOW);
   audit_log("dlopen TelephonyUtilities: %s%s", handle ? "ok" : "failed: ",
@@ -383,18 +442,41 @@ static void introspect_telephony_utilities(void) {
     "TUCallServicesClient",
     "TUProxyCall",
     "TURoute",
+    "TUHandle",
+    "TUAnswerRequest",
+    "TUCallDisplayContext",
   };
   for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
     Class c = NSClassFromString([NSString stringWithUTF8String:classes[i]]);
     audit_log("class %s: %s", classes[i], c ? "present" : "missing");
   }
+  typedef NSString* (*StatusStrFn)(int);
+  StatusStrFn status_str = (StatusStrFn)dlsym(RTLD_DEFAULT, "TUStringForCallStatus");
+  if (status_str) {
+    for (int st = 0; st <= 7; ++st) {
+      NSString* s = status_str(st);
+      audit_log("TUStringForCallStatus(%d) = %s", st, s ? s.UTF8String : "<nil>");
+    }
+  }
   dump_matching_class_methods("TUCallServicesInterface", "interface");
-  dump_matching_instance_methods("TURoute", "init");
-  dump_matching_instance_methods("TURoute", "set");
+  dump_matching_instance_methods("TUHandle", "init");
+  dump_matching_instance_methods("TUAnswerRequest", "unique");
   dump_matching_instance_methods("TUProxyCall", "init");
   dump_matching_instance_methods("TUProxyCall", "setCallStatus");
+  dump_matching_instance_methods("TUProxyCall", "setOutgoing");
+  dump_matching_instance_methods("TUProxyCall", "setCallerName");
+  dump_matching_instance_methods("TUProxyCall", "setDisplayContext");
+  dump_matching_instance_methods("TUProxyCall", "setHasSent");
+  dump_matching_instance_methods("TUProxyCall", "setDisconnected");
+  dump_matching_instance_methods("TUProxyCall", "setEnded");
+  dump_matching_instance_methods("TUProxyCall", "setCallUUID");
   dump_protocol_methods("TUCallServicesXPCClient");
   dump_protocol_methods("TUCallCenterXPCClient");
+  static const char* const kServerNeedles[] = {"answer", "decline", "reject", "disconnect", "screen"};
+  dump_protocol_matching("TUCallServicesXPCServer", kServerNeedles,
+                         sizeof(kServerNeedles) / sizeof(kServerNeedles[0]));
+  dump_protocol_matching("TUCallCenterXPCServer", kServerNeedles,
+                         sizeof(kServerNeedles) / sizeof(kServerNeedles[0]));
   dump_protocol_recursive_depth(NSProtocolFromString(@"TUCallServicesXPCClient"), 0);
   dump_protocol_methods("TURouteControllerActions");
   dump_protocol_methods("TUAudioDeviceControllerActions");
@@ -514,6 +596,8 @@ static id find_interface(Protocol* proto, const char* const* candidates, size_t 
 static const char* kind_name(uint16_t kind) {
   switch (kind) {
     case kKindDial: return "dial";
+    case kKindAnswer: return "answer";
+    case kKindReject: return "reject";
     case kKindHangup: return "hangup";
     case kKindMute: return "mute";
     case kKindSpeaker: return "speaker";
@@ -526,6 +610,7 @@ static const char* state_name(uint16_t state) {
   switch (state) {
     case kStateConnecting: return "connecting";
     case kStateDialing: return "dialing";
+    case kStateRinging: return "ringing";
     case kStateActive: return "active";
     case kStateHolding: return "holding";
     case kStateDisconnected: return "disconnected";
@@ -561,7 +646,8 @@ static void mask_number(const char* num, char out[kCallNumberBytes]) {
   }
 }
 
-static BOOL send_call_cmd(uint16_t kind, const char* num, uint16_t flags, int* out_errno) {
+static BOOL send_call_cmd_session(uint64_t session, uint16_t kind, const char* num,
+                                    uint16_t flags, int* out_errno) {
   struct CallFrame frame;
   memset(&frame, 0, sizeof(frame));
   frame.magic = kCallMagic;
@@ -572,7 +658,7 @@ static BOOL send_call_cmd(uint16_t kind, const char* num, uint16_t flags, int* o
   if (g_session == 0) g_session = 1;
   uint64_t seq = ++g_seq;
   if (seq == 0) seq = ++g_seq;
-  frame.session = g_session;
+  frame.session = session != 0 ? session : g_session;
   frame.sequence = seq;
   pthread_mutex_unlock(&g_state_lock);
   if (num && num[0] != '\0') {
@@ -585,13 +671,22 @@ static BOOL send_call_cmd(uint16_t kind, const char* num, uint16_t flags, int* o
   int rc = sysctlbyname("net.idroid.call", NULL, NULL, &frame, sizeof(frame));
   int err = rc == 0 ? 0 : errno;
   if (out_errno) *out_errno = err;
-  audit_log("cmd %s seq=%llu flags=%u num=%s rc=%d errno=%d",
-            kind_name(kind), (unsigned long long)seq, (unsigned)flags, masked, rc, err);
+  audit_log("cmd %s sess=0x%llx seq=%llu flags=%u num=%s rc=%d errno=%d",
+            kind_name(kind), (unsigned long long)frame.session,
+            (unsigned long long)seq, (unsigned)flags, masked, rc, err);
   return rc == 0;
 }
 
-static BOOL copy_owned_active_number(NSString* uuid, BOOL require_uuid, char out[kCallNumberBytes]) {
+static BOOL send_call_cmd(uint16_t kind, const char* num, uint16_t flags, int* out_errno) {
+  return send_call_cmd_session(0, kind, num, flags, out_errno);
+}
+
+static BOOL copy_owned_active_call(NSString* uuid, BOOL require_uuid, char out[kCallNumberBytes],
+                                   uint64_t* out_session, BOOL* out_incoming, BOOL* out_ringing) {
   out[0] = '\0';
+  if (out_session) *out_session = 0;
+  if (out_incoming) *out_incoming = NO;
+  if (out_ringing) *out_ringing = NO;
   pthread_mutex_lock(&g_state_lock);
   BOOL match = (g_active_call_uuid != nil);
   if (match && require_uuid)
@@ -601,12 +696,24 @@ static BOOL copy_owned_active_number(NSString* uuid, BOOL require_uuid, char out
   if (match) {
     memcpy(out, g_active_number, kCallNumberBytes);
     out[kCallNumberBytes - 1] = '\0';
+    if (out_session) *out_session = g_active_call_session;
+    if (out_incoming) *out_incoming = g_active_is_incoming;
+    if (out_ringing) *out_ringing = g_active_ringing;
   }
   pthread_mutex_unlock(&g_state_lock);
   return match;
 }
 
-static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status) {
+static id build_phone_handle(NSString* number) {
+  Class cls = NSClassFromString(@"TUHandle");
+  if (!cls) return nil;
+  NSString* val = (number && number.length > 0) ? number : @"Unknown";
+  // TUHandleTypePhoneNumber == 2
+  return alloc_init_with_int_obj(cls, "initWithType:value:", 2, val);
+}
+
+static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status,
+                           BOOL is_incoming, NSString* caller_name) {
   if (!uuid || uuid.length == 0) return nil;
   Class cls = NSClassFromString(@"TUProxyCall");
   if (!cls) {
@@ -624,11 +731,15 @@ static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status
     id use_provider = provider ?: g_telephony_provider;
     if (use_provider) call_void_1(call, "setProvider:", use_provider);
     if (handle) call_void_1(call, "setHandle:", handle);
-    call_void_bool(call, "setOutgoing:", YES);
+    call_void_bool(call, "setOutgoing:", !is_incoming);
+    call_void_bool(call, "setHasSentInvitation:", !is_incoming);
     call_void_bool(call, "setHostedOnCurrentDevice:", YES);
     call_void_bool(call, "setHostOnCurrentDevice:", YES);
     call_void_bool(call, "setEndpointOnCurrentDevice:", YES);
     call_void_bool(call, "setWantsHoldMusic:", NO);
+    if (is_incoming && caller_name && caller_name.length > 0) {
+      call_void_1(call, "setCallerNameFromNetwork:", caller_name);
+    }
     if (tu_status == 6) {
       call_void_int(call, "setDisconnectedReason:", 2);
       call_void_int(call, "setEndedReason:", 2);
@@ -638,12 +749,12 @@ static id build_proxy_call(NSString* uuid, id handle, id provider, int tu_status
                                              requiringSecureCoding:YES
                                                              error:&err];
     if (!archived) {
-      audit_log("build_proxy_call(status=%d): NSSecureCoding failed: %s",
-                tu_status, safe_desc(err).UTF8String);
+      audit_log("build_proxy_call(status=%d incoming=%d): NSSecureCoding failed: %s",
+                tu_status, is_incoming ? 1 : 0, safe_desc(err).UTF8String);
       return nil;
     }
-    audit_log("build_proxy_call(status=%d): ready (%lu bytes) uuid=%s",
-              tu_status, (unsigned long)archived.length, uuid.UTF8String);
+    audit_log("build_proxy_call(status=%d incoming=%d): ready (%lu bytes) uuid=%s",
+              tu_status, is_incoming ? 1 : 0, (unsigned long)archived.length, uuid.UTF8String);
     return call;
   } @catch (NSException* ex) {
     audit_log("build_proxy_call: threw %s: %s",
@@ -656,6 +767,7 @@ static int map_tu_status(uint16_t call_state) {
   switch (call_state) {
     case kStateConnecting:
     case kStateDialing: return 3;      // TUCallStatusSending
+    case kStateRinging: return 4;      // TUCallStatusIncoming
     case kStateActive: return 1;       // TUCallStatusActive
     case kStateHolding: return 2;      // TUCallStatusHeld
     case kStateDisconnected:
@@ -695,24 +807,62 @@ static void notify_routes_updated(void) {
   }
 }
 
-static void notify_clients_state(uint16_t call_state) {
-  if (call_state == 3) return;  // ignore ringing; scope is outgoing-only
+static void notify_clients_state(uint16_t call_state, uint64_t frame_session, NSString* frame_number) {
   BOOL terminal = (call_state == kStateDisconnected || call_state == kStateFailed);
   int tu_status = map_tu_status(call_state);
   NSArray* server_conns = nil;
   NSArray* anon_conns = nil;
   NSString* uuid = nil;
+  NSString* caller_name = nil;
   id handle = nil;
   id provider = nil;
+  BOOL is_incoming = NO;
   BOOL had_active = NO;
   pthread_mutex_lock(&g_state_lock);
+  if (call_state == kStateRinging) {
+    if (g_active_call_uuid != nil) {
+      if (!g_active_is_incoming || g_active_call_session != frame_session) {
+        pthread_mutex_unlock(&g_state_lock);
+        audit_log("ignoring ringing state while another call is active");
+        return;
+      }
+    } else {
+      g_active_call_uuid = [[[NSUUID UUID] UUIDString] copy];
+      g_active_call_session = frame_session;
+      g_active_is_incoming = YES;
+      g_active_ringing = YES;
+      g_active_provider = g_telephony_provider;
+      g_active_tu_status = tu_status;
+      char num_buf[kCallNumberBytes];
+      sanitize_number(frame_number, num_buf);
+      memcpy(g_active_number, num_buf, kCallNumberBytes);
+      NSString* num_str = num_buf[0] ? [NSString stringWithUTF8String:num_buf] : @"";
+      g_active_handle = build_phone_handle(num_str);
+      char masked[kCallNumberBytes];
+      mask_number(num_buf, masked);
+      audit_log("incoming call ringing sess=0x%llx uuid=%s num=%s",
+                (unsigned long long)frame_session, g_active_call_uuid.UTF8String, masked);
+    }
+  } else if ((call_state == kStateConnecting || call_state == kStateDialing) && g_active_is_incoming) {
+    pthread_mutex_unlock(&g_state_lock);
+    return;
+  }
+
   uuid = g_active_call_uuid;
   handle = g_active_handle;
   provider = g_active_provider;
+  is_incoming = g_active_is_incoming;
   had_active = (uuid != nil);
-  if (had_active) g_active_tu_status = tu_status;
+  if (had_active) {
+    g_active_tu_status = tu_status;
+    if (call_state == kStateActive) g_active_ringing = NO;
+    if (g_active_number[0]) caller_name = [NSString stringWithUTF8String:g_active_number];
+  }
   if (terminal) {
     g_active_call_uuid = nil;
+    g_active_call_session = 0;
+    g_active_is_incoming = NO;
+    g_active_ringing = NO;
     g_active_handle = nil;
     g_active_provider = nil;
     g_active_tu_status = 0;
@@ -722,14 +872,14 @@ static void notify_clients_state(uint16_t call_state) {
   if (g_client_connections.count > 0) anon_conns = [g_client_connections copy];
   pthread_mutex_unlock(&g_state_lock);
 
-  audit_log("state -> %s (%u) tu_status=%d uuid=%s server_conns=%lu anon_conns=%lu",
-            state_name(call_state), (unsigned)call_state, tu_status,
+  audit_log("state -> %s (%u) tu_status=%d incoming=%d uuid=%s server_conns=%lu anon_conns=%lu",
+            state_name(call_state), (unsigned)call_state, tu_status, is_incoming ? 1 : 0,
             uuid ? uuid.UTF8String : "<none>",
             (unsigned long)server_conns.count, (unsigned long)anon_conns.count);
   if (!had_active || tu_status == 0) return;
   if ((!server_conns || server_conns.count == 0) && (!anon_conns || anon_conns.count == 0)) return;
 
-  id proxy_call = build_proxy_call(uuid, handle, provider, tu_status);
+  id proxy_call = build_proxy_call(uuid, handle, provider, tu_status, is_incoming, caller_name);
   NSArray* current_calls = terminal ? @[] : (proxy_call ? @[proxy_call] : nil);
   if (!terminal && !current_calls) return;
   id disconnected_call = terminal ? proxy_call : nil;
@@ -841,8 +991,14 @@ static void* call_state_thread(void* arg) {
     }
     seen = reply.generation;
     uint16_t st = reply.frame.state;
+    uint64_t sess = reply.frame.session;
+    char num_copy[kCallNumberBytes];
+    size_t nlen = strnlen((const char*)reply.frame.number, kCallNumberBytes - 1);
+    memcpy(num_copy, reply.frame.number, nlen);
+    num_copy[nlen] = '\0';
+    NSString* num_str = nlen > 0 ? [NSString stringWithUTF8String:num_copy] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
-      notify_clients_state(st);
+      notify_clients_state(st, sess, num_str);
     });
   }
   return NULL;
@@ -906,6 +1062,8 @@ static NSDictionary* build_local_routes(void) {
 - (void)shouldAllowRingingCallStatusIndicator:(BOOL)allow;
 - (void)enteredForegroundForCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier;
 - (void)dialWithRequest:(id)request displayContext:(id)displayContext;
+- (void)answerCallWithRequest:(id)request;
+- (void)answerCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier;
 - (void)setUplinkMuted:(BOOL)muted forCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier;
 - (void)disconnectCurrentCallAndActivateHeld;
 - (void)disconnectCurrentCall;
@@ -980,17 +1138,21 @@ static NSDictionary* build_local_routes(void) {
 
 - (void)requestInitialState:(void (^)(NSArray* calls))reply {
   NSString* uuid = nil;
+  NSString* caller_name = nil;
   id handle = nil;
   id provider = nil;
+  BOOL is_incoming = NO;
   int tu_status = 0;
   pthread_mutex_lock(&g_state_lock);
   uuid = g_active_call_uuid;
   handle = g_active_handle;
   provider = g_active_provider;
+  is_incoming = g_active_is_incoming;
   tu_status = g_active_tu_status;
+  if (g_active_number[0]) caller_name = [NSString stringWithUTF8String:g_active_number];
   pthread_mutex_unlock(&g_state_lock);
   id call = (uuid && tu_status > 0 && tu_status < 6)
-                ? build_proxy_call(uuid, handle, provider, tu_status)
+                ? build_proxy_call(uuid, handle, provider, tu_status, is_incoming, caller_name)
                 : nil;
   NSArray* list = call ? @[call] : @[];
   if (take_log_slot())
@@ -1034,7 +1196,7 @@ static NSDictionary* build_local_routes(void) {
   }
   if (call_bool_0(request, "isVideo")) {
     audit_log("dialWithRequest: rejecting video/FaceTime request");
-    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateFailed); });
+    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateFailed, 0, @""); });
     return;
   }
   id uuid_obj = call_id_0(request, "uniqueProxyIdentifier");
@@ -1070,6 +1232,9 @@ static NSDictionary* build_local_routes(void) {
     busy = YES;
   } else {
     g_active_call_uuid = [uuid copy];
+    g_active_call_session = g_session;
+    g_active_is_incoming = NO;
+    g_active_ringing = NO;
     g_active_handle = picked_handle;
     g_active_provider = req_provider;
     g_active_tu_status = 3;
@@ -1084,32 +1249,63 @@ static NSDictionary* build_local_routes(void) {
   int err = 0;
   if (!send_call_cmd(kKindDial, num, 0, &err)) {
     audit_log("dialWithRequest: failed to send dial command (errno=%d)", err);
-    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateFailed); });
+    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateFailed, 0, @""); });
   }
+}
+
+- (void)sendAnswer:(const char*)reason uuid:(NSString*)uuid requireUUID:(BOOL)require_uuid {
+  char num[kCallNumberBytes];
+  uint64_t sess = 0;
+  BOOL is_incoming = NO;
+  BOOL is_ringing = NO;
+  if (!copy_owned_active_call(uuid, require_uuid, num, &sess, &is_incoming, &is_ringing) || !is_incoming) {
+    audit_log("%s: ignoring answer for non-owned/non-incoming call uuid=%s",
+              reason, uuid ? uuid.UTF8String : "<nil>");
+    return;
+  }
+  int err = 0;
+  if (!send_call_cmd_session(sess, kKindAnswer, num, 0, &err)) {
+    audit_log("%s: answer send failed (errno=%d)", reason, err);
+  }
+}
+
+- (void)answerCallWithRequest:(id)request {
+  id uuid_obj = request ? call_id_0(request, "uniqueProxyIdentifier") : nil;
+  NSString* uuid = [uuid_obj isKindOfClass:[NSString class]] ? (NSString*)uuid_obj : nil;
+  [self sendAnswer:"answerCallWithRequest" uuid:uuid requireUUID:(uuid != nil && uuid.length > 0)];
+}
+
+- (void)answerCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier {
+  [self sendAnswer:"answerCallWithUniqueProxyIdentifier" uuid:uniqueProxyIdentifier requireUUID:YES];
 }
 
 - (void)setUplinkMuted:(BOOL)muted forCallWithUniqueProxyIdentifier:(NSString*)uniqueProxyIdentifier {
   char num[kCallNumberBytes];
-  if (!copy_owned_active_number(uniqueProxyIdentifier, YES, num)) {
+  uint64_t sess = 0;
+  if (!copy_owned_active_call(uniqueProxyIdentifier, YES, num, &sess, NULL, NULL)) {
     audit_log("setUplinkMuted: ignoring non-owned call uuid=%s",
               uniqueProxyIdentifier ? uniqueProxyIdentifier.UTF8String : "<nil>");
     return;
   }
   int err = 0;
-  send_call_cmd(kKindMute, num, muted ? 1 : 0, &err);
+  send_call_cmd_session(sess, kKindMute, num, muted ? 1 : 0, &err);
 }
 
 - (void)sendHangup:(const char*)reason uuid:(NSString*)uuid requireUUID:(BOOL)require_uuid {
   char num[kCallNumberBytes];
-  if (!copy_owned_active_number(uuid, require_uuid, num)) {
+  uint64_t sess = 0;
+  BOOL is_incoming = NO;
+  BOOL is_ringing = NO;
+  if (!copy_owned_active_call(uuid, require_uuid, num, &sess, &is_incoming, &is_ringing)) {
     audit_log("%s: ignoring hangup for non-owned call uuid=%s",
               reason, uuid ? uuid.UTF8String : "<nil>");
     return;
   }
+  uint16_t kind = (is_incoming && is_ringing) ? kKindReject : kKindHangup;
   int err = 0;
-  if (!send_call_cmd(kKindHangup, num, 0, &err)) {
-    audit_log("%s: hangup send failed (errno=%d), clearing UI state", reason, err);
-    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateDisconnected); });
+  if (!send_call_cmd_session(sess, kind, num, 0, &err)) {
+    audit_log("%s: %s send failed (errno=%d), clearing UI state", reason, kind_name(kind), err);
+    dispatch_async(dispatch_get_main_queue(), ^{ notify_clients_state(kStateDisconnected, sess, @""); });
   }
 }
 
@@ -1133,7 +1329,8 @@ static NSDictionary* build_local_routes(void) {
                uuid:(NSString*)uuid
         requireUUID:(BOOL)require_uuid {
   char num[kCallNumberBytes];
-  if (!copy_owned_active_number(uuid, require_uuid, num)) {
+  uint64_t sess = 0;
+  if (!copy_owned_active_call(uuid, require_uuid, num, &sess, NULL, NULL)) {
     audit_log("pickRoute: ignoring route change for non-owned call uuid=%s",
               uuid ? uuid.UTF8String : "<nil>");
     return;
@@ -1145,7 +1342,7 @@ static NSDictionary* build_local_routes(void) {
   int err = 0;
   audit_log("pickRoute id=%s speaker=%d",
             uniqueIdentifier ? uniqueIdentifier.UTF8String : "<nil>", speaker ? 1 : 0);
-  send_call_cmd(kKindSpeaker, num, speaker ? 1 : 0, &err);
+  send_call_cmd_session(sess, kKindSpeaker, num, speaker ? 1 : 0, &err);
   dispatch_async(dispatch_get_main_queue(), ^{ notify_routes_updated(); });
 }
 

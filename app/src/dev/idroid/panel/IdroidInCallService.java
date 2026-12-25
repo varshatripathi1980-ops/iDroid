@@ -7,6 +7,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.Person;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -35,11 +36,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @SuppressWarnings("deprecation")  // setAudioRoute for API < 34
 public final class IdroidInCallService extends InCallService {
     private static final String TAG = "iDroid";
-    private static final String CHANNEL_ID = "idroid_calls";
-    private static final int NOTIFICATION_ID = 4949;
+    private static final String OLD_CHANNEL_ID = "idroid_calls";
+    private static final String CHANNEL_ID = "idroid_calls_v2";
+    private static final int NOTIFICATION_ID_BRIDGED = 4949;
+    private static final int NOTIFICATION_ID_EXTERNAL = 4950;
     static final String ACTION_ANSWER = "dev.idroid.panel.CALL_ANSWER";
     static final String ACTION_DECLINE = "dev.idroid.panel.CALL_DECLINE";
     static final String ACTION_HANGUP = "dev.idroid.panel.CALL_HANGUP";
+    private static final String EXTRA_BRIDGED = "bridged";
 
     private static volatile IdroidInCallService instance;
     private static volatile Call ownedCall;
@@ -49,6 +53,8 @@ public final class IdroidInCallService extends InCallService {
     private volatile List<CallEndpoint> availableEndpoints;
     private volatile boolean mutedState;
     private volatile boolean speakerState;
+    private long ownedConnectTimeMs;
+    private long externalConnectTimeMs;
 
     interface ExternalListener {
         void onExternalCallChanged(Call call);
@@ -58,9 +64,14 @@ public final class IdroidInCallService extends InCallService {
         @Override
         public void onStateChanged(Call call, int state) {
             if (call != ownedCall) return;
+            if (state == Call.STATE_ACTIVE && ownedConnectTimeMs == 0) {
+                ownedConnectTimeMs = System.currentTimeMillis();
+            }
             CallLink.onOwnedCallState(call, mapState(state));
             if (state == Call.STATE_DISCONNECTED) {
                 clearOwned(call);
+            } else {
+                updateNotification(call, true);
             }
         }
 
@@ -76,10 +87,13 @@ public final class IdroidInCallService extends InCallService {
         @Override
         public void onStateChanged(Call call, int state) {
             if (call != externalCall) return;
+            if (state == Call.STATE_ACTIVE && externalConnectTimeMs == 0) {
+                externalConnectTimeMs = System.currentTimeMillis();
+            }
             if (state == Call.STATE_DISCONNECTED) {
                 clearExternal(call);
             } else {
-                updateExternalNotification(call);
+                updateNotification(call, false);
                 notifyExternalListeners(call);
             }
         }
@@ -111,7 +125,8 @@ public final class IdroidInCallService extends InCallService {
             oldExternal.unregisterCallback(externalCallback);
             externalCall = null;
         }
-        cancelNotification();
+        cancelNotification(NOTIFICATION_ID_BRIDGED);
+        cancelNotification(NOTIFICATION_ID_EXTERNAL);
         notifyExternalListeners(null);
         if (instance == this) instance = null;
         Log.i(TAG, "IdroidInCallService unbound");
@@ -126,18 +141,31 @@ public final class IdroidInCallService extends InCallService {
         String number = handleNumber(call);
         if (outgoing && ownedCall == null && CallLink.tryBindOwnedCall(call, number)) {
             ownedCall = call;
+            ownedConnectTimeMs = call.getState() == Call.STATE_ACTIVE ? System.currentTimeMillis() : 0;
             call.registerCallback(ownedCallback);
             CallLink.onOwnedCallState(call, mapState(call.getState()));
+            updateNotification(call, true);
             Log.i(TAG, "IdroidInCallService: bound outgoing iOS call (Android UI suppressed)");
             return;
         }
-        // Unrelated call (incoming, waiting, or started outside iDroid): keep completely separate.
+        if (!outgoing && call.getState() == Call.STATE_RINGING
+                && ownedCall == null && CallLink.tryBindIncomingCall(call, number)) {
+            ownedCall = call;
+            ownedConnectTimeMs = 0;
+            call.registerCallback(ownedCallback);
+            CallLink.onOwnedCallState(call, CallLink.STATE_RINGING);
+            updateNotification(call, true);
+            Log.i(TAG, "IdroidInCallService: bound incoming call to iOS (shade notification active)");
+            return;
+        }
+        // Fallback when iOS is not connected or a second waiting call arrives.
         if (externalCall != null && externalCall != call) {
             externalCall.unregisterCallback(externalCallback);
         }
         externalCall = call;
+        externalConnectTimeMs = call.getState() == Call.STATE_ACTIVE ? System.currentTimeMillis() : 0;
         call.registerCallback(externalCallback);
-        updateExternalNotification(call);
+        updateNotification(call, false);
         notifyExternalListeners(call);
         launchExternalUi();
         Log.i(TAG, "IdroidInCallService: external call surfaced via InCallActivity");
@@ -211,16 +239,51 @@ public final class IdroidInCallService extends InCallService {
         externalListeners.remove(l);
     }
 
+    static boolean answerOwned(Call expected) {
+        IdroidInCallService svc = instance;
+        if (svc == null || expected == null || expected != ownedCall) return false;
+        try {
+            expected.answer(VideoProfile.STATE_AUDIO_ONLY);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "IdroidInCallService: answerOwned failed", e);
+            return false;
+        }
+    }
+
+    static boolean rejectOwned(Call expected) {
+        IdroidInCallService svc = instance;
+        if (svc == null || expected == null || expected != ownedCall) return false;
+        try {
+            expected.reject(false, null);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "IdroidInCallService: rejectOwned failed", e);
+            return false;
+        }
+    }
+
     static boolean hangupOwned(Call expected) {
         IdroidInCallService svc = instance;
         if (svc == null || expected == null || expected != ownedCall) return false;
         try {
-            expected.disconnect();
+            if (expected.getState() == Call.STATE_RINGING) expected.reject(false, null);
+            else expected.disconnect();
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "IdroidInCallService: disconnect failed", e);
             return false;
         }
+    }
+
+    static void answerBridged() {
+        Call call = ownedCall;
+        if (call != null) answerOwned(call);
+    }
+
+    static void hangupBridged() {
+        Call call = ownedCall;
+        if (call != null) hangupOwned(call);
     }
 
     static boolean setMutedOwned(Call expected, boolean muted) {
@@ -319,6 +382,8 @@ public final class IdroidInCallService extends InCallService {
         if (ownedCall == call) {
             call.unregisterCallback(ownedCallback);
             ownedCall = null;
+            ownedConnectTimeMs = 0;
+            cancelNotification(NOTIFICATION_ID_BRIDGED);
         }
     }
 
@@ -326,7 +391,8 @@ public final class IdroidInCallService extends InCallService {
         if (externalCall == call) {
             call.unregisterCallback(externalCallback);
             externalCall = null;
-            cancelNotification();
+            externalConnectTimeMs = 0;
+            cancelNotification(NOTIFICATION_ID_EXTERNAL);
             notifyExternalListeners(null);
         }
     }
@@ -339,6 +405,7 @@ public final class IdroidInCallService extends InCallService {
         switch (telecomState) {
             case Call.STATE_CONNECTING: return CallLink.STATE_CONNECTING;
             case Call.STATE_DIALING: return CallLink.STATE_DIALING;
+            case Call.STATE_RINGING: return CallLink.STATE_RINGING;
             case Call.STATE_ACTIVE: return CallLink.STATE_ACTIVE;
             case Call.STATE_HOLDING: return CallLink.STATE_HOLDING;
             case Call.STATE_DISCONNECTED: return CallLink.STATE_DISCONNECTED;
@@ -365,66 +432,114 @@ public final class IdroidInCallService extends InCallService {
         }
     }
 
-    private void updateExternalNotification(Call call) {
+    private void updateNotification(Call call, boolean bridged) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) return;
         String num = handleNumber(call);
-        if (num.isEmpty()) num = getString(R.string.call_bridge);
+        if (num.isEmpty()) num = "Unknown caller";
         int state = call.getState();
-        Intent open = new Intent(this, InCallActivity.class);
+        boolean ringing = state == Call.STATE_RINGING;
+        int notifId = bridged ? NOTIFICATION_ID_BRIDGED : NOTIFICATION_ID_EXTERNAL;
+        int reqBase = bridged ? 10 : 20;
+
+        Intent open = new Intent(this, bridged ? MainActivity.class : InCallActivity.class);
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent contentPi = PendingIntent.getActivity(this, 1, open, piFlags);
+        PendingIntent contentPi = PendingIntent.getActivity(this, reqBase, open, piFlags);
+        PendingIntent answerPi = actionPi(ACTION_ANSWER, bridged, reqBase + 1);
+        PendingIntent declinePi = actionPi(ACTION_DECLINE, bridged, reqBase + 2);
+        PendingIntent hangupPi = actionPi(ACTION_HANGUP, bridged, reqBase + 3);
 
         Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.sym_action_call)
-                .setContentTitle(stateLabel(state))
-                .setContentText(num)
+                .setContentTitle(num)
+                .setContentText(stateLabel(state))
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_CALL)
-                .setContentIntent(contentPi)
-                .setFullScreenIntent(contentPi, state == Call.STATE_RINGING);
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setContentIntent(contentPi);
 
-        if (state == Call.STATE_RINGING) {
-            b.addAction(actionBtn(ACTION_ANSWER, "Answer", 2));
-            b.addAction(actionBtn(ACTION_DECLINE, "Decline", 3));
+        long connectMs = bridged ? ownedConnectTimeMs : externalConnectTimeMs;
+        if (state == Call.STATE_ACTIVE && connectMs > 0) {
+            b.setWhen(connectMs).setShowWhen(true).setUsesChronometer(true);
+        }
+        if (ringing) {
+            b.setFullScreenIntent(contentPi, true);
+        }
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            Api31Style.apply(b, num, ringing, answerPi, declinePi, hangupPi);
+        } else if (ringing) {
+            b.addAction(new Notification.Action.Builder(null, "Answer", answerPi).build());
+            b.addAction(new Notification.Action.Builder(null, "Decline", declinePi).build());
         } else {
-            b.addAction(actionBtn(ACTION_HANGUP, "Hang up", 4));
+            b.addAction(new Notification.Action.Builder(null, "Hang up", hangupPi).build());
         }
         try {
-            nm.notify(NOTIFICATION_ID, b.build());
+            nm.notify(notifId, b.build());
         } catch (RuntimeException e) {
             Log.w(TAG, "IdroidInCallService: notify failed", e);
         }
     }
 
-    private Notification.Action actionBtn(String action, String label, int reqCode) {
-        Intent i = new Intent(this, ActionReceiver.class).setAction(action);
-        PendingIntent pi = PendingIntent.getBroadcast(
+    private PendingIntent actionPi(String action, boolean bridged, int reqCode) {
+        Intent i = new Intent(this, ActionReceiver.class)
+                .setAction(action)
+                .putExtra(EXTRA_BRIDGED, bridged);
+        return PendingIntent.getBroadcast(
                 this, reqCode, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Action.Builder(null, label, pi).build();
     }
 
-    private void cancelNotification() {
+    private void cancelNotification(int notifId) {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.cancel(NOTIFICATION_ID);
+        if (nm != null) nm.cancel(notifId);
     }
 
     private static void ensureChannel(Context c) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         if (nm == null) return;
+        try {
+            nm.deleteNotificationChannel(OLD_CHANNEL_ID);
+        } catch (RuntimeException ignored) {
+        }
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, "Phone calls", NotificationManager.IMPORTANCE_HIGH);
-        ch.setDescription("Incoming and non-iOS calls while iDroid is the default Phone app");
+        ch.setDescription("Incoming and active calls while iDroid is the default Phone app");
+        ch.setSound(null, null);
+        ch.enableVibration(false);
+        ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(ch);
     }
 
     public static final class ActionReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            String action = intent == null ? null : intent.getAction();
-            if (ACTION_ANSWER.equals(action)) answerExternal();
-            else if (ACTION_DECLINE.equals(action) || ACTION_HANGUP.equals(action)) hangupExternal();
+            if (intent == null) return;
+            String action = intent.getAction();
+            boolean bridged = intent.getBooleanExtra(EXTRA_BRIDGED, false);
+            if (ACTION_ANSWER.equals(action)) {
+                if (bridged) answerBridged();
+                else answerExternal();
+            } else if (ACTION_DECLINE.equals(action) || ACTION_HANGUP.equals(action)) {
+                if (bridged) hangupBridged();
+                else hangupExternal();
+            }
+        }
+    }
+
+    @TargetApi(31)
+    private static final class Api31Style {
+        static void apply(Notification.Builder b, String callerName, boolean ringing,
+                          PendingIntent answerPi, PendingIntent declinePi, PendingIntent hangupPi) {
+            Person caller = new Person.Builder()
+                    .setName(callerName)
+                    .setImportant(true)
+                    .build();
+            if (ringing) {
+                b.setStyle(Notification.CallStyle.forIncomingCall(caller, declinePi, answerPi));
+            } else {
+                b.setStyle(Notification.CallStyle.forOngoingCall(caller, hangupPi));
+            }
         }
     }
 

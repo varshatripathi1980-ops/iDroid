@@ -61,12 +61,23 @@ int main() {
   check(callbridge::submit(make_frame(callbridge::Kind::kState, 1, 3, "5550100")) ==
             callbridge::SubmitResult::kInvalid,
         "state frame rejected on command path");
-  check(callbridge::submit(make_frame(callbridge::Kind::kAnswer, 1, 4, "5550100")) ==
+  check(callbridge::submit(make_frame(callbridge::Kind::kAnswer, 1, 4, "555;bad")) ==
             callbridge::SubmitResult::kInvalid,
-        "answer command rejected for outgoing-only scope");
-  check(callbridge::submit(make_frame(callbridge::Kind::kReject, 1, 5, "5550100")) ==
+        "answer command with non-dial chars rejected");
+  check(callbridge::submit(make_frame(callbridge::Kind::kReject, 1, 5, "555;bad")) ==
             callbridge::SubmitResult::kInvalid,
-        "reject command rejected for outgoing-only scope");
+        "reject command with non-dial chars rejected");
+  check(callbridge::submit(make_frame(callbridge::Kind::kAnswer, 7, 1, "+15550100")) ==
+            callbridge::SubmitResult::kOk,
+        "valid answer command queued");
+  check(callbridge::submit(make_frame(callbridge::Kind::kReject, 7, 2, "")) ==
+            callbridge::SubmitResult::kOk,
+        "valid reject command queued");
+  callbridge::Frame ctrl{};
+  check(callbridge::pop_command(&ctrl) && ctrl.kind == static_cast<uint16_t>(callbridge::Kind::kAnswer),
+        "answer dequeued first");
+  check(callbridge::pop_command(&ctrl) && ctrl.kind == static_cast<uint16_t>(callbridge::Kind::kReject),
+        "reject dequeued second");
 
   const auto dial = make_frame(callbridge::Kind::kDial, 42, 1, "+15550100");
   check(callbridge::submit(dial) == callbridge::SubmitResult::kOk, "valid dial queued");

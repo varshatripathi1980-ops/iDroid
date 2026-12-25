@@ -62,6 +62,8 @@ final class CallLink {
     private static final int MAX_OUTBOX = 16;
 
     private static final int KIND_DIAL = 1;
+    private static final int KIND_ANSWER = 2;
+    private static final int KIND_REJECT = 3;
     private static final int KIND_HANGUP = 4;
     private static final int KIND_MUTE = 5;
     private static final int KIND_SPEAKER = 6;
@@ -69,6 +71,7 @@ final class CallLink {
 
     static final int STATE_CONNECTING = 1;
     static final int STATE_DIALING = 2;
+    static final int STATE_RINGING = 3;
     static final int STATE_ACTIVE = 4;
     static final int STATE_HOLDING = 5;
     static final int STATE_DISCONNECTED = 6;
@@ -98,9 +101,11 @@ final class CallLink {
     private long activeCmdSession;
     private long lastCmdSequence;
     private long activeCallSession;
+    private long nextIncomingSession = 0x4000_0000_0000_0001L;
     private long nextStateSequence = 1;
     private String activeNumber = "";
     private boolean ownedOutgoing;
+    private boolean ownedIncoming;
     private boolean ownershipAmbiguous;
     private boolean touchedMute;
     private boolean touchedSpeaker;
@@ -167,6 +172,17 @@ final class CallLink {
         }
     }
 
+    static boolean isGuestConnected() {
+        CallLink link;
+        synchronized (CallLink.class) {
+            link = instance;
+        }
+        if (link == null) return false;
+        synchronized (link.lock) {
+            return !link.stopped && link.socket != null;
+        }
+    }
+
     static boolean tryBindOwnedCall(Call call, String handleNumber) {
         CallLink link;
         synchronized (CallLink.class) {
@@ -187,6 +203,31 @@ final class CallLink {
         }
     }
 
+    static boolean tryBindIncomingCall(Call call, String handleNumber) {
+        CallLink link;
+        synchronized (CallLink.class) {
+            link = instance;
+        }
+        if (link == null || call == null) return false;
+        synchronized (link.lock) {
+            if (link.stopped || link.socket == null) return false;
+            if (link.ownedOutgoing || link.ownedIncoming || link.ownershipAmbiguous || link.boundOwnedCall != null)
+                return false;
+            long session = link.nextIncomingSession++;
+            if (session == 0) session = link.nextIncomingSession++;
+            link.ownedIncoming = true;
+            link.ownedOutgoing = false;
+            link.ownershipAmbiguous = false;
+            link.boundOwnedCall = call;
+            link.pendingDialNumber = null;
+            link.activeCallSession = session;
+            link.activeNumber = sanitizeForFrame(handleNumber);
+            link.touchedMute = false;
+            link.touchedSpeaker = false;
+            return true;
+        }
+    }
+
     static void onOwnedCallState(Call call, int state) {
         if (state == 0) return;
         CallLink link;
@@ -203,6 +244,7 @@ final class CallLink {
             if (state == STATE_DISCONNECTED) {
                 link.boundOwnedCall = null;
                 link.ownedOutgoing = false;
+                link.ownedIncoming = false;
                 link.ownershipAmbiguous = false;
                 link.pendingDialNumber = null;
                 link.activeCallSession = 0;
@@ -212,6 +254,18 @@ final class CallLink {
             }
         }
         link.enqueueState(session, number, state);
+    }
+
+    private static String sanitizeForFrame(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), NUMBER_BYTES - 1));
+        for (int i = 0; i < s.length() && sb.length() < NUMBER_BYTES - 1; i++) {
+            char c = s.charAt(i);
+            if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#' || c == ',' || c == ';') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String normalizeDigits(String s) {
@@ -508,6 +562,12 @@ final class CallLink {
             case KIND_DIAL:
                 placeCall(session, sequence, number);
                 break;
+            case KIND_ANSWER:
+                answerCall(session, sequence, number);
+                break;
+            case KIND_REJECT:
+                rejectCall(session, sequence, number);
+                break;
             case KIND_HANGUP:
                 endCall(session, sequence, number);
                 break;
@@ -524,12 +584,38 @@ final class CallLink {
     }
 
     private boolean isOwnedCommandLocked(long session, long sequence, String number) {
-        if (!ownedOutgoing || ownershipAmbiguous || session != activeCallSession) return false;
+        if (!(ownedOutgoing || ownedIncoming) || ownershipAmbiguous || session != activeCallSession) return false;
         if (session == activeCmdSession && Long.compareUnsigned(sequence, lastCmdSequence) <= 0) return false;
         if (!number.isEmpty() && !number.equals(activeNumber)) return false;
         activeCmdSession = session;
         lastCmdSequence = sequence;
         return true;
+    }
+
+    private void answerCall(long session, long sequence, String number) {
+        Call exact;
+        synchronized (lock) {
+            if (!ownedIncoming || !isOwnedCommandLocked(session, sequence, number)) {
+                Log.w(TAG, "call link: ignoring answer for non-owned incoming call");
+                return;
+            }
+            exact = boundOwnedCall;
+        }
+        if (exact != null && IdroidInCallService.answerOwned(exact)) return;
+        Log.w(TAG, "call link: answerOwned failed");
+    }
+
+    private void rejectCall(long session, long sequence, String number) {
+        Call exact;
+        synchronized (lock) {
+            if (!ownedIncoming || !isOwnedCommandLocked(session, sequence, number)) {
+                Log.w(TAG, "call link: ignoring reject for non-owned incoming call");
+                return;
+            }
+            exact = boundOwnedCall;
+        }
+        if (exact != null && IdroidInCallService.rejectOwned(exact)) return;
+        Log.w(TAG, "call link: rejectOwned failed");
     }
 
     private void placeCall(long session, long sequence, String number) {
@@ -552,8 +638,8 @@ final class CallLink {
             return;
         }
         synchronized (lock) {
-            if (ownedOutgoing || ownershipAmbiguous) {
-                Log.w(TAG, "call link: rejecting dial while an outgoing call is already active");
+            if (ownedOutgoing || ownedIncoming || ownershipAmbiguous) {
+                Log.w(TAG, "call link: rejecting dial while a call is already active");
                 enqueueState(session, number, STATE_FAILED);
                 return;
             }
@@ -597,8 +683,9 @@ final class CallLink {
         if (IdroidInCallService.isBound()) {
             if (exact != null && IdroidInCallService.hangupOwned(exact)) return;
             synchronized (lock) {
-                if (!ownedOutgoing || session != activeCallSession) return;
+                if (!(ownedOutgoing || ownedIncoming) || session != activeCallSession) return;
                 ownedOutgoing = false;
+                ownedIncoming = false;
                 pendingDialNumber = null;
                 boundOwnedCall = null;
                 activeCallSession = 0;
@@ -726,7 +813,8 @@ final class CallLink {
         b.putShort((short) KIND_STATE);
         b.putLong(session);
         b.putLong(seq);
-        byte[] num = number == null ? new byte[0] : number.getBytes(StandardCharsets.US_ASCII);
+        String safe = sanitizeForFrame(number);
+        byte[] num = safe.getBytes(StandardCharsets.US_ASCII);
         int len = Math.min(num.length, NUMBER_BYTES - 1);
         b.put(num, 0, len);
         for (int i = len; i < NUMBER_BYTES; i++) b.put((byte) 0);
