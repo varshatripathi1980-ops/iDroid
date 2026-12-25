@@ -675,19 +675,20 @@ static void notify_routes_updated(void) {
   pthread_mutex_unlock(&g_state_lock);
   SEL sel_routes = sel_registerName("handleLocalRoutesByUniqueIdentifierUpdated:");
   if (!protocol_has_selector(g_client_proto, sel_routes)) return;
-  NSArray* groups[] = {server_conns ?: @[], anon_conns ?: @[]};
-  const char* tags[] = {"server-conn", "anon-conn"};
-  for (int g = 0; g < 2; ++g) {
+  NSArray* groups = @[server_conns ?: @[], anon_conns ?: @[]];
+  NSArray* tags = @[@"server-conn", @"anon-conn"];
+  for (NSUInteger g = 0; g < 2; ++g) {
+    NSString* tag = tags[g];
     for (id conn in groups[g]) {
       @try {
         int pid = call_int_0(conn, "processIdentifier");
         id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
-          audit_log("route callback %s pid=%d error: %s", tags[g], pid, safe_desc(err).UTF8String);
+          audit_log("route callback %s pid=%d error: %s", tag.UTF8String, pid, safe_desc(err).UTF8String);
         });
         if (!proxy) continue;
         call_void_1(proxy, "handleLocalRoutesByUniqueIdentifierUpdated:", routes);
       } @catch (NSException* ex) {
-        audit_log("route callback %s threw %s: %s", tags[g],
+        audit_log("route callback %s threw %s: %s", tag.UTF8String,
                   ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
       }
     }
@@ -745,14 +746,15 @@ static void notify_clients_state(uint16_t call_state) {
     return;
   }
 
-  NSArray* groups[] = {server_conns ?: @[], anon_conns ?: @[]};
-  const char* tags[] = {"server-conn", "anon-conn"};
-  for (int g = 0; g < 2; ++g) {
+  NSArray* groups = @[server_conns ?: @[], anon_conns ?: @[]];
+  NSArray* tags = @[@"server-conn", @"anon-conn"];
+  for (NSUInteger g = 0; g < 2; ++g) {
+    NSString* tag = tags[g];
     for (id conn in groups[g]) {
       @try {
         int pid = call_int_0(conn, "processIdentifier");
         id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
-          audit_log("callback %s pid=%d proxy error: %s", tags[g], pid, safe_desc(err).UTF8String);
+          audit_log("callback %s pid=%d proxy error: %s", tag.UTF8String, pid, safe_desc(err).UTF8String);
         });
         if (!proxy) continue;
         if (has_changed_reply) {
@@ -760,17 +762,17 @@ static void notify_clients_state(uint16_t call_state) {
               (void (*)(id, SEL, id, id, void (^)(void)))objc_msgSend;
           fn(proxy, sel_changed_reply, current_calls, disconnected_call, ^{});
           audit_log("callback %s pid=%d sent handleCurrentCallsChanged:reply: (count=%lu disc=%d)",
-                    tags[g], pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
+                    tag.UTF8String, pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
         } else if (has_changed) {
           call_void_2(proxy, "handleCurrentCallsChanged:callDisconnected:", current_calls, disconnected_call);
           audit_log("callback %s pid=%d sent handleCurrentCallsChanged: (count=%lu disc=%d)",
-                    tags[g], pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
+                    tag.UTF8String, pid, (unsigned long)current_calls.count, disconnected_call ? 1 : 0);
         } else if (has_reset && terminal) {
           call_void_1(proxy, "resetWithState:", @[]);
-          audit_log("callback %s pid=%d sent resetWithState:", tags[g], pid);
+          audit_log("callback %s pid=%d sent resetWithState:", tag.UTF8String, pid);
         }
       } @catch (NSException* ex) {
-        audit_log("callback %s threw %s: %s", tags[g],
+        audit_log("callback %s threw %s: %s", tag.UTF8String,
                   ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
       }
     }
@@ -795,7 +797,8 @@ static void register_client_endpoint(id endpoint) {
       audit_log("anon-conn=%p invalidated", (__bridge void*)strong_conn);
     });
     call_void_1(conn, "setInterruptionHandler:", ^{
-      audit_log("anon-conn=%p interrupted", (__bridge void*)weak_conn);
+      id strong_conn = weak_conn;
+      audit_log("anon-conn=%p interrupted", (__bridge void*)strong_conn);
     });
     pthread_mutex_lock(&g_state_lock);
     if (!g_client_connections) g_client_connections = [NSMutableArray new];
