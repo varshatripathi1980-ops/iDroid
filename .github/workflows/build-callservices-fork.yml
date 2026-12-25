@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build CallServices (fork)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64e idroid-callservices
+        run: |
+          mkdir -p build/guest-callservices
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -O1 -Wall -fobjc-arc \
+            -framework Foundation guest/callservices/idroid-callservices.m \
+            -o build/guest-callservices/idroid-callservices
+          codesign -f -s - --entitlements guest/callservices/entitlements.plist \
+            build/guest-callservices/idroid-callservices
+          file build/guest-callservices/idroid-callservices
+          ls -lh build/guest-callservices/idroid-callservices
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-callservices-arm64e
+          path: build/guest-callservices/idroid-callservices
+          if-no-files-found: error
