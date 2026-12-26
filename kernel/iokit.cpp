@@ -6411,8 +6411,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // the command's id, and the body stays out of the log.
       const bool redact_body = cls == "AppleKeyStore" || cls == "AppleCredentialManager";
       if (cls == "AppleKeyStore" || cls == "AppleCredentialManager") {
-        static std::atomic<uint32_t> g_aks_acm_logs{0};
-        if (g_aks_acm_logs.fetch_add(1, std::memory_order_relaxed) < 400) {
+        static std::atomic<uint32_t> g_aks_sel17{0}, g_aks_sel35{0}, g_other_logs{0};
+        bool show = true;
+        if (cls == "AppleKeyStore" && selector == 17)
+          show = g_aks_sel17.fetch_add(1, std::memory_order_relaxed) < 5;
+        else if (cls == "AppleKeyStore" && selector == 35)
+          show = g_aks_sel35.fetch_add(1, std::memory_order_relaxed) < 5;
+        else
+          show = g_other_logs.fetch_add(1, std::memory_order_relaxed) < 400;
+        if (show) {
           if (cls == "AppleKeyStore") {
             logf("aks-probe sel=%u type=%u in=%zu/%zu out=%u/%u/%llu",
                  selector, cn.type, inputs.size(), inband.size(),
@@ -7131,6 +7138,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              inband_out = 0;
+              break;
+            case 0x1a: case 0x2c:
+              // Probe: accept 0-output ACM environment/context commands (0x1a, 0x2c) so we can
+              // observe what Settings -> Face ID & Passcode -> Turn Passcode On calls next.
+              logf("acm-probe handled cmd=%#x in=%zu -> ok", static_cast<uint8_t>(inband[4]), inband.size());
               inband_out = 0;
               break;
             case 0x12: case 0x25: {
