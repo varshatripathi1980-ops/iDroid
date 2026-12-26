@@ -6409,9 +6409,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
       // the command's id, and the body stays out of the log.
-      const bool redact_body = (cls == "AppleKeyStore" &&
-                                (selector == 10 || selector == 11 || selector == 43)) ||
-                               cls == "AppleCredentialManager";
+      const bool redact_body = cls == "AppleKeyStore" || cls == "AppleCredentialManager";
+      if (cls == "AppleKeyStore" || cls == "AppleCredentialManager") {
+        static std::atomic<uint32_t> g_aks_acm_logs{0};
+        if (g_aks_acm_logs.fetch_add(1, std::memory_order_relaxed) < 400) {
+          if (cls == "AppleKeyStore") {
+            logf("aks-probe sel=%u type=%u in=%zu/%zu out=%u/%u/%llu",
+                 selector, cn.type, inputs.size(), inband.size(),
+                 scalar_out, inband_out, (unsigned long long)ool_out);
+          } else {
+            const uint32_t cmd = inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0;
+            logf("acm-probe sel=%u cmd=%#x in=%zu out=%u/%u",
+                 selector, cmd, inband.size(), scalar_out, inband_out);
+          }
+        }
+      }
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
