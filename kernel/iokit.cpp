@@ -4281,8 +4281,8 @@ void acm_zero(void* p, size_t n) {
   while (n--) *b++ = 0;
 }
 
-void acm_create_ctx(uint8_t out_id[16]) {
-  if (!g_acm_store) return;
+uint32_t acm_create_ctx(uint8_t out_id[16], uint32_t* out_live = nullptr) {
+  if (!g_acm_store) return 1;
   shm::Hold hold(g_acm_store->lock);
   size_t pick = 0;
   uint64_t oldest = UINT64_MAX;
@@ -4293,22 +4293,56 @@ void acm_create_ctx(uint8_t out_id[16]) {
   auto& c = g_acm_store->ctx[pick];
   acm_zero(&c, sizeof c);
   c.used = true;
-  c.seq = ++g_acm_store->next_seq;
+  uint64_t seq = ++g_acm_store->next_seq;
+  if (static_cast<uint32_t>(seq) == 0) seq = ++g_acm_store->next_seq;
+  c.seq = seq;
   memcpy(c.id, out_id, 16);
   if (getrandom(c.seed, sizeof c.seed, 0) != static_cast<ssize_t>(sizeof c.seed)) {
     memcpy(c.seed, out_id, 16);
     memcpy(c.seed + 16, out_id, 16);
   }
+  if (out_live) {
+    uint32_t live = 0;
+    for (size_t i = 0; i < kAcmMaxContexts; ++i) if (g_acm_store->ctx[i].used) ++live;
+    *out_live = live;
+  }
+  return static_cast<uint32_t>(c.seq);
 }
 
-void acm_delete_ctx(const uint8_t id[16]) {
-  if (!g_acm_store) return;
+uint32_t acm_delete_ctx(const uint8_t id[16], bool* out_hit = nullptr, uint32_t* out_live = nullptr) {
+  if (!g_acm_store) return 0;
+  shm::Hold hold(g_acm_store->lock);
+  uint32_t seq = 0;
+  bool hit = false;
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      seq = static_cast<uint32_t>(g_acm_store->ctx[i].seq);
+      acm_zero(&g_acm_store->ctx[i], sizeof g_acm_store->ctx[i]);
+      hit = true;
+    }
+  }
+  if (out_hit) *out_hit = hit;
+  if (out_live) {
+    uint32_t live = 0;
+    for (size_t i = 0; i < kAcmMaxContexts; ++i) if (g_acm_store->ctx[i].used) ++live;
+    *out_live = live;
+  }
+  return seq;
+}
+
+uint32_t acm_ctx_tracking(const uint8_t id[16], bool* out_hit = nullptr) {
+  if (!g_acm_store) return 1;
   shm::Hold hold(g_acm_store->lock);
   for (size_t i = 0; i < kAcmMaxContexts; ++i) {
     if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
-      acm_zero(&g_acm_store->ctx[i], sizeof g_acm_store->ctx[i]);
+      if (out_hit) *out_hit = true;
+      return static_cast<uint32_t>(g_acm_store->ctx[i].seq);
     }
   }
+  if (out_hit) *out_hit = false;
+  uint64_t seq = ++g_acm_store->next_seq;
+  if (static_cast<uint32_t>(seq) == 0) seq = ++g_acm_store->next_seq;
+  return static_cast<uint32_t>(seq);
 }
 
 void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size_t len,
@@ -7352,7 +7386,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
-          acm_create_ctx(reinterpret_cast<uint8_t*>(obytes.data()));
+          uint32_t live = 0;
+          const uint32_t tracking = acm_create_ctx(reinterpret_cast<uint8_t*>(obytes.data()), &live);
+          memcpy(obytes.data() + 17, &tracking, 4);
+          logf("acm-probe ctx-create[%s:%d] seq=%u live=%u", acm_caller_name(), getpid(), tracking, live);
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -7373,8 +7410,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02:
-              if (inband.size() >= 24)
-                acm_delete_ctx(reinterpret_cast<const uint8_t*>(inband.data() + 8));
+              if (inband.size() >= 24) {
+                bool hit = false;
+                uint32_t live = 0;
+                const uint32_t seq = acm_delete_ctx(reinterpret_cast<const uint8_t*>(inband.data() + 8), &hit, &live);
+                logf("acm-probe ctx-del[%s:%d] seq=%u hit=%d live=%u", acm_caller_name(), getpid(), seq, hit ? 1 : 0, live);
+              }
               inband_out = 0;
               break;
             case 0x05: case 0x06: case 0x09: case 0x13:
@@ -7462,8 +7503,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               const uint32_t valid = non_zero ? 1u : 0u;
               memcpy(obytes.data(), &valid, 4);
               if (need == 9u && non_zero) {
-                const uint32_t tracking = 1u;
+                bool hit = false;
+                const uint32_t tracking = acm_ctx_tracking(reinterpret_cast<const uint8_t*>(inband.data() + 8), &hit);
                 memcpy(obytes.data() + 5, &tracking, 4);
+                logf("acm-probe ctx-ext[%s:%d] seq=%u hit=%d", acm_caller_name(), getpid(), tracking, hit ? 1 : 0);
               }
               break;
             }
