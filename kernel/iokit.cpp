@@ -7522,7 +7522,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x19: {
               uint32_t vid = 0;
               if (inband.size() >= 12) memcpy(&vid, inband.data() + 8, 4);
-              const bool absent = acm::absent_env_variable(inband.data(), inband.size());
+              const bool absent = acm::absent_env_variable(inband.data(), inband.size()) || vid == 69;
               logf("acm-probe getenv[%s:%d] var=%u in=%zu out=%u absent=%d",
                    acm_caller_name(), getpid(), vid, inband.size(), inband_out, absent ? 1 : 0);
               if (absent) {
