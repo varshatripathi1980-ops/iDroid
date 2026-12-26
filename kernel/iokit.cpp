@@ -7140,11 +7140,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
-            case 0x1a: case 0x28: case 0x2c:
-              // Probe: accept 0-output ACM environment/context commands (0x1a, 0x28 SetData, 0x2c SetEnvVar).
-              logf("acm-probe handled cmd=%#x in=%zu -> ok", static_cast<uint8_t>(inband[4]), inband.size());
+            case 0x1a: case 0x28: case 0x2c: {
+              const uint8_t cmd = static_cast<uint8_t>(inband[4]);
+              if (cmd == 0x28 && inband.size() >= 32) {
+                uint32_t w1 = 0, w2 = 0;
+                memcpy(&w1, inband.data() + 24, 4);
+                memcpy(&w2, inband.data() + 28, 4);
+                logf("acm-probe setdata cmd=0x28 in=%zu w1=%u w2=%u -> ok", inband.size(), w1, w2);
+              } else {
+                logf("acm-probe handled cmd=%#x in=%zu -> ok", cmd, inband.size());
+              }
               inband_out = 0;
               break;
+            }
             case 0x12: case 0x25: {
               bool non_zero = false;
               if (!acm::external_form_request(inband.data(), inband.size(), non_zero)) {
@@ -7170,6 +7178,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               [[fallthrough]];
             case 0x29:
+              if (static_cast<uint8_t>(inband[4]) == 0x29 && inband.size() >= 32) {
+                uint32_t w1 = 0, w2 = 0;
+                memcpy(&w1, inband.data() + 24, 4);
+                memcpy(&w2, inband.data() + 28, 4);
+                const uint32_t flag = inband.size() >= 33 ? static_cast<uint8_t>(inband[32]) : 0;
+                logf("acm-probe getdata cmd=0x29 in=%zu out=%u w1=%u w2=%u flag=%u",
+                     inband.size(), inband_out, w1, w2, flag);
+              }
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
