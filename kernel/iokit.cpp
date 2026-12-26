@@ -7419,6 +7419,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               inband_out = 0;
               break;
             case 0x05: case 0x06: case 0x09: case 0x13:
+              if (static_cast<uint8_t>(inband[4]) == 0x13 && inband.size() >= 24) {
+                bool hit = false;
+                const uint32_t seq = acm_ctx_tracking(reinterpret_cast<const uint8_t*>(inband.data() + 8), &hit);
+                logf("acm-probe ctx-getext[%s:%d] seq=%u hit=%d", acm_caller_name(), getpid(), seq, hit ? 1 : 0);
+              }
               inband_out = 0;
               break;
             case 0x1a: case 0x28: case 0x2c: {
@@ -7484,8 +7489,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                      fits ? acm_small_u32(raw + 32 + w2, extra, 0) : -1,
                      fits ? acm_small_u32(raw + 32 + w2, extra, 4) : -1,
                      fits ? acm_small_u32(raw + 32 + w2, extra, 8) : -1);
+              } else if (cmd == 0x2c && inband.size() >= 12) {
+                uint32_t vid = 0;
+                memcpy(&vid, inband.data() + 8, 4);
+                logf("acm-probe setenv[%s:%d] var=%u in=%zu -> ok", acm_caller_name(), getpid(), vid, inband.size());
               } else {
-                logf("acm-probe handled cmd=%#x in=%zu -> ok", cmd, inband.size());
+                logf("acm-probe handled[%s:%d] cmd=%#x in=%zu -> ok", acm_caller_name(), getpid(), cmd, inband.size());
               }
               inband_out = 0;
               break;
@@ -7510,12 +7519,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               break;
             }
-            case 0x19:
-              if (acm::absent_env_variable(inband.data(), inband.size())) {
+            case 0x19: {
+              uint32_t vid = 0;
+              if (inband.size() >= 12) memcpy(&vid, inband.data() + 8, 4);
+              const bool absent = acm::absent_env_variable(inband.data(), inband.size());
+              logf("acm-probe getenv[%s:%d] var=%u in=%zu out=%u absent=%d",
+                   acm_caller_name(), getpid(), vid, inband.size(), inband_out, absent ? 1 : 0);
+              if (absent) {
                 out.ret = kIOReturnNotFound;
                 return true;
               }
-              [[fallthrough]];
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            }
             case 0x29:
               if (static_cast<uint8_t>(inband[4]) == 0x29 && inband.size() >= 32) {
                 uint32_t w1 = 0, w2 = 0;
