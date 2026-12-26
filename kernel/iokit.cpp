@@ -4246,6 +4246,154 @@ struct LatestCompassMotion {
 LatestMotion* g_latest_motion;
 LatestCompassMotion* g_latest_compass_motion;
 
+constexpr size_t kAcmMaxContexts = 64;
+constexpr size_t kAcmMaxSlots = 4;
+constexpr size_t kAcmMaxData = 256;
+
+struct AcmSlot {
+  uint16_t type;
+  uint16_t len;
+  uint8_t data[kAcmMaxData];
+};
+
+struct AcmContext {
+  bool used;
+  uint64_t seq;
+  uint8_t id[16];
+  uint8_t seed[32];
+  AcmSlot slots[kAcmMaxSlots];
+};
+
+struct AcmStore {
+  shm::Lock lock;
+  uint64_t next_seq;
+  uint8_t fallback_seed[32];
+  bool has_fallback_seed;
+  AcmContext ctx[kAcmMaxContexts];
+};
+
+AcmStore* g_acm_store;
+
+void acm_zero(void* p, size_t n) {
+  volatile uint8_t* b = static_cast<volatile uint8_t*>(p);
+  while (n--) *b++ = 0;
+}
+
+void acm_create_ctx(uint8_t out_id[16]) {
+  if (!g_acm_store) return;
+  shm::Hold hold(g_acm_store->lock);
+  size_t pick = 0;
+  uint64_t oldest = UINT64_MAX;
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (!g_acm_store->ctx[i].used) { pick = i; break; }
+    if (g_acm_store->ctx[i].seq < oldest) { oldest = g_acm_store->ctx[i].seq; pick = i; }
+  }
+  auto& c = g_acm_store->ctx[pick];
+  acm_zero(&c, sizeof c);
+  c.used = true;
+  c.seq = ++g_acm_store->next_seq;
+  memcpy(c.id, out_id, 16);
+  if (getrandom(c.seed, sizeof c.seed, 0) != static_cast<ssize_t>(sizeof c.seed)) {
+    memcpy(c.seed, out_id, 16);
+    memcpy(c.seed + 16, out_id, 16);
+  }
+}
+
+void acm_delete_ctx(const uint8_t id[16]) {
+  if (!g_acm_store) return;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      acm_zero(&g_acm_store->ctx[i], sizeof g_acm_store->ctx[i]);
+    }
+  }
+}
+
+void acm_set_data(const uint8_t id[16], uint16_t type, const uint8_t* data, size_t len) {
+  if (!g_acm_store || len > kAcmMaxData) return;
+  shm::Hold hold(g_acm_store->lock);
+  AcmContext* found = nullptr;
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      found = &g_acm_store->ctx[i];
+      break;
+    }
+  }
+  if (!found) {
+    size_t pick = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+      if (!g_acm_store->ctx[i].used) { pick = i; break; }
+      if (g_acm_store->ctx[i].seq < oldest) { oldest = g_acm_store->ctx[i].seq; pick = i; }
+    }
+    found = &g_acm_store->ctx[pick];
+    acm_zero(found, sizeof *found);
+    found->used = true;
+    found->seq = ++g_acm_store->next_seq;
+    memcpy(found->id, id, 16);
+    if (getrandom(found->seed, sizeof found->seed, 0) != static_cast<ssize_t>(sizeof found->seed)) {
+      memcpy(found->seed, id, 16);
+      memcpy(found->seed + 16, id, 16);
+    }
+  }
+  for (size_t s = 0; s < kAcmMaxSlots; ++s) {
+    if (found->slots[s].len > 0 && found->slots[s].type == type) {
+      if (len == 0) {
+        acm_zero(&found->slots[s], sizeof found->slots[s]);
+      } else {
+        found->slots[s].len = static_cast<uint16_t>(len);
+        memcpy(found->slots[s].data, data, len);
+      }
+      return;
+    }
+  }
+  if (len == 0) return;
+  for (size_t s = 0; s < kAcmMaxSlots; ++s) {
+    if (found->slots[s].len == 0) {
+      found->slots[s].type = type;
+      found->slots[s].len = static_cast<uint16_t>(len);
+      memcpy(found->slots[s].data, data, len);
+      return;
+    }
+  }
+}
+
+bool acm_get_seed(const uint8_t id[16], uint8_t out_seed[32]) {
+  if (!g_acm_store) return false;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      memcpy(out_seed, g_acm_store->ctx[i].seed, 32);
+      return true;
+    }
+  }
+  if (!g_acm_store->has_fallback_seed) {
+    if (getrandom(g_acm_store->fallback_seed, 32, 0) != 32) return false;
+    g_acm_store->has_fallback_seed = true;
+  }
+  memcpy(out_seed, g_acm_store->fallback_seed, 32);
+  return true;
+}
+
+bool acm_get_data(const uint8_t id[16], uint16_t type, uint8_t* out_data, uint16_t* out_len, size_t max_len) {
+  if (!g_acm_store || !out_len) return false;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      for (size_t s = 0; s < kAcmMaxSlots; ++s) {
+        if (g_acm_store->ctx[i].slots[s].len > 0 && g_acm_store->ctx[i].slots[s].type == type) {
+          const uint16_t len = g_acm_store->ctx[i].slots[s].len;
+          *out_len = len;
+          if (out_data && max_len >= len) memcpy(out_data, g_acm_store->ctx[i].slots[s].data, len);
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
   HidDeviceMotionEvent e{};
@@ -7118,6 +7266,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          acm_create_ctx(reinterpret_cast<uint8_t*>(obytes.data()));
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -7137,7 +7286,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   0x0b ContextVerifyAclConstraint and 0x20 ...ForOperation -> verdict (u32)
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
-            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+            case 0x02:
+              if (inband.size() >= 24)
+                acm_delete_ctx(reinterpret_cast<const uint8_t*>(inband.data() + 8));
+              inband_out = 0;
+              break;
+            case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
             case 0x1a: case 0x28: case 0x2c: {
@@ -7146,6 +7300,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 uint32_t w1 = 0, w2 = 0;
                 memcpy(&w1, inband.data() + 24, 4);
                 memcpy(&w2, inband.data() + 28, 4);
+                const uint16_t dtype = static_cast<uint16_t>(w1 & 0xffffu);
+                if (w2 == 0) {
+                  acm_set_data(reinterpret_cast<const uint8_t*>(inband.data() + 8), dtype, nullptr, 0);
+                } else if (w2 <= kAcmMaxData && inband.size() >= 32 + w2) {
+                  acm_set_data(reinterpret_cast<const uint8_t*>(inband.data() + 8), dtype,
+                               reinterpret_cast<const uint8_t*>(inband.data() + 32), w2);
+                }
                 logf("acm-probe setdata cmd=0x28 in=%zu w1=%u w2=%u -> ok", inband.size(), w1, w2);
               } else {
                 logf("acm-probe handled cmd=%#x in=%zu -> ok", cmd, inband.size());
@@ -7183,25 +7344,51 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 memcpy(&w1, inband.data() + 24, 4);
                 memcpy(&w2, inband.data() + 28, 4);
                 const uint32_t flag = inband.size() >= 33 ? static_cast<uint8_t>(inband[32]) : 0;
-                logf("acm-probe getdata cmd=0x29 in=%zu out=%u w1=%u w2=%u flag=%u",
-                     inband.size(), inband_out, w1, w2, flag);
-                if (w1 == 13 && w2 == 1 && inband_out == 4) {
-                  const uint32_t sz = 32;
-                  obytes.assign(4, 0);
-                  memcpy(obytes.data(), &sz, 4);
-                  logf("acm-probe getdata(13,1) -> size=%u", sz);
-                  break;
-                }
-                if (w1 == 13 && inband_out >= 32) {
-                  obytes.assign(inband_out, 0);
-                  if (getrandom(obytes.data(), 32, 0) != 32) {
-                    out.ret = kIOReturnNoResources;
-                    return true;
+                const uint16_t dtype = static_cast<uint16_t>(w1 & 0xffffu);
+                const uint8_t prop = static_cast<uint8_t>(w2 & 0xffu);
+                const auto* ctx_id = reinterpret_cast<const uint8_t*>(inband.data() + 8);
+                if (dtype == 13 || dtype == 14) {
+                  if (prop == 1 && inband_out == 4) {
+                    const uint32_t sz = 32;
+                    obytes.assign(4, 0);
+                    memcpy(obytes.data(), &sz, 4);
+                    logf("acm-probe getdata(%u,1) -> size=32", dtype);
+                    break;
                   }
-                  inband_out = 32;
-                  logf("acm-probe getdata(13,%u) -> 32B", w2);
-                  break;
+                  if (prop == 0 && inband_out >= 32) {
+                    obytes.assign(32, 0);
+                    if (!acm_get_seed(ctx_id, reinterpret_cast<uint8_t*>(obytes.data()))) {
+                      out.ret = kIOReturnNoResources;
+                      return true;
+                    }
+                    inband_out = 32;
+                    logf("acm-probe getdata(%u,0) -> 32B", dtype);
+                    break;
+                  }
                 }
+                uint16_t slen = 0;
+                uint8_t sbuf[kAcmMaxData];
+                const bool found = acm_get_data(ctx_id, dtype, sbuf, &slen, sizeof sbuf);
+                logf("acm-probe getdata cmd=0x29 in=%zu out=%u w1=%u(dt=%u) w2=%u(p=%u) flag=%u found=%d len=%u",
+                     inband.size(), inband_out, w1, dtype, w2, prop, flag, found ? 1 : 0, slen);
+                if (found) {
+                  if (prop == 1 && inband_out >= 4) {
+                    const uint32_t sz = slen;
+                    obytes.assign(4, 0);
+                    memcpy(obytes.data(), &sz, 4);
+                    inband_out = 4;
+                    acm_zero(sbuf, sizeof sbuf);
+                    break;
+                  }
+                  if (prop == 0 && inband_out >= slen) {
+                    obytes.assign(slen, 0);
+                    memcpy(obytes.data(), sbuf, slen);
+                    inband_out = slen;
+                    acm_zero(sbuf, sizeof sbuf);
+                    break;
+                  }
+                }
+                acm_zero(sbuf, sizeof sbuf);
               }
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
@@ -7309,6 +7496,7 @@ void set_serial(const char* serial) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
+  g_acm_store = shm::make<AcmStore>();
 }
 
 }  // namespace idroid::iokit
