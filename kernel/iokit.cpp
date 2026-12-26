@@ -4251,7 +4251,7 @@ constexpr size_t kAcmMaxSlots = 4;
 constexpr size_t kAcmMaxData = 256;
 
 struct AcmSlot {
-  uint16_t type;
+  uint32_t type;
   uint16_t len;
   uint8_t data[kAcmMaxData];
 };
@@ -4309,7 +4309,7 @@ void acm_delete_ctx(const uint8_t id[16]) {
   }
 }
 
-void acm_set_data(const uint8_t id[16], uint16_t type, const uint8_t* data, size_t len) {
+void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size_t len) {
   if (!g_acm_store || len > kAcmMaxData) return;
   shm::Hold hold(g_acm_store->lock);
   AcmContext* found = nullptr;
@@ -4423,90 +4423,22 @@ int acm_small_u32(const uint8_t* p, size_t len, size_t off) {
   return v <= 64 ? static_cast<int>(v) : -1;
 }
 
-// Attempts clean-room AEAD unwrap of ACM dataType=7 payloads using the context's
-// dynamic 32-byte seed (dataType 13). Never logs secret/plaintext bytes.
-bool acm_try_unwrap_dt7(const uint8_t ctx_id[16], const uint8_t seed[32],
-                        const uint8_t* blob, size_t len, bool has_p14, uint8_t p14,
-                        std::vector<uint8_t>& out_plain,
-                        const char** out_layout, const char** out_key, const char** out_aad) {
-  if (len < 29 || len > kAcmMaxData) return false;
-  struct KeyCand { const char* name; uint8_t key[32]; };
-  KeyCand keys[6]{};
-  keys[0].name = "hkdf_ctx_acm_transport";
+// Clean-room unwrap of ACM dataType=7 v2 transport payload:
+//   blob = hdr(1) || IV(16) || CT(len - 33) || TAG(16)
+//   key  = HKDF-SHA256(salt = ctx_id[16], ikm = seed_dt13[32], info = "acm_transport")
+//   AEAD = AES-256-GCM with empty AAD.
+// Never logs secret/plaintext bytes.
+bool acm_unwrap_dt7_v2(const uint8_t ctx_id[16], const uint8_t seed[32],
+                       const uint8_t* blob, size_t len, std::vector<uint8_t>& out_plain) {
+  if (!blob || len < 33 || len > kAcmMaxData) return false;
+  uint8_t key[32]{};
   aks::crypto::hkdf_sha256(ctx_id, 16, seed, 32,
-                           reinterpret_cast<const uint8_t*>("acm_transport"), 13, keys[0].key, 32);
-  keys[1].name = "hkdf_ctx_empty";
-  aks::crypto::hkdf_sha256(ctx_id, 16, seed, 32, nullptr, 0, keys[1].key, 32);
-  keys[2].name = "hkdf_zero_acm_transport";
-  aks::crypto::hkdf_sha256(nullptr, 0, seed, 32,
-                           reinterpret_cast<const uint8_t*>("acm_transport"), 13, keys[2].key, 32);
-  keys[3].name = "hkdf_zero_empty";
-  aks::crypto::hkdf_sha256(nullptr, 0, seed, 32, nullptr, 0, keys[3].key, 32);
-  keys[4].name = "hkdf_ctx_passcode";
-  aks::crypto::hkdf_sha256(ctx_id, 16, seed, 32,
-                           reinterpret_cast<const uint8_t*>("passcode"), 8, keys[4].key, 32);
-  keys[5].name = "raw_seed";
-  memcpy(keys[5].key, seed, 32);
-
-  struct Layout {
-    const char* name;
-    bool chacha;
-    size_t hdr, iv_off, iv_len, ct_off, ct_len, tag_off;
-  };
-  Layout layouts[12]{};
-  size_t nl = 0;
-  auto add = [&](const char* name, bool chacha, size_t hdr, size_t iv_len, bool tag_first) {
-    if (len < hdr + iv_len + 16) return;
-    const size_t ct_len = len - hdr - iv_len - 16;
-    if (tag_first) {
-      layouts[nl++] = {name, chacha, hdr, hdr, iv_len, hdr + iv_len + 16, ct_len, hdr + iv_len};
-    } else {
-      layouts[nl++] = {name, chacha, hdr, hdr, iv_len, hdr + iv_len, ct_len, len - 16};
-    }
-  };
-  add("gcm_iv16_ct_tag", false, 0, 16, false);
-  add("gcm_iv12_ct_tag", false, 0, 12, false);
-  add("gcm_b1_iv16_ct_tag", false, 1, 16, false);
-  add("gcm_b1_iv12_ct_tag", false, 1, 12, false);
-  add("gcm_iv16_tag_ct", false, 0, 16, true);
-  add("gcm_b1_iv16_tag_ct", false, 1, 16, true);
-  add("gcm_iv12_tag_ct", false, 0, 12, true);
-  add("gcm_b1_iv12_tag_ct", false, 1, 12, true);
-  add("cc_n12_ct_tag", true, 0, 12, false);
-  add("cc_b1_n12_ct_tag", true, 1, 12, false);
-  add("cc_n12_tag_ct", true, 0, 12, true);
-  add("cc_b1_n12_tag_ct", true, 1, 12, true);
-
-  bool ok = false;
-  std::vector<uint8_t> pt;
-  for (size_t li = 0; li < nl && !ok; ++li) {
-    const auto& l = layouts[li];
-    struct AadCand { const char* name; const uint8_t* ptr; size_t len; };
-    AadCand aads[3]{{"empty", nullptr, 0}, {}, {}};
-    size_t na = 1;
-    if (l.hdr) aads[na++] = {"b0", blob, l.hdr};
-    if (has_p14) aads[na++] = {"p14", &p14, 1};
-    pt.assign(l.ct_len, 0);
-    for (size_t ki = 0; ki < std::size(keys) && !ok; ++ki) {
-      for (size_t ai = 0; ai < na && !ok; ++ai) {
-        const auto& a = aads[ai];
-        bool hit = l.chacha
-            ? aks::crypto::chacha20_poly1305_open(keys[ki].key, blob + l.iv_off,
-                                                  a.ptr, a.len, blob + l.ct_off, l.ct_len,
-                                                  blob + l.tag_off, pt.data())
-            : aks::crypto::aes256_gcm_open(keys[ki].key, blob + l.iv_off, l.iv_len,
-                                           a.ptr, a.len, blob + l.ct_off, l.ct_len,
-                                           blob + l.tag_off, pt.data());
-        if (hit) {
-          ok = true;
-          *out_layout = l.name;
-          *out_key = keys[ki].name;
-          *out_aad = a.name;
-        }
-      }
-    }
-  }
-  for (auto& k : keys) aks::crypto::secure_zero(k.key, sizeof k.key);
+                           reinterpret_cast<const uint8_t*>("acm_transport"), 13, key, 32);
+  const size_t ct_len = len - 33;
+  std::vector<uint8_t> pt(ct_len, 0);
+  const bool ok = aks::crypto::aes256_gcm_open(key, blob + 1, 16, nullptr, 0,
+                                               blob + 17, ct_len, blob + len - 16, pt.data());
+  aks::crypto::secure_zero(key, sizeof key);
   if (ok) {
     out_plain = std::move(pt);
     return true;
@@ -4515,7 +4447,7 @@ bool acm_try_unwrap_dt7(const uint8_t ctx_id[16], const uint8_t seed[32],
   return false;
 }
 
-bool acm_get_data(const uint8_t id[16], uint16_t type, uint8_t* out_data, uint16_t* out_len, size_t max_len) {
+bool acm_get_data(const uint8_t id[16], uint32_t type, uint8_t* out_data, uint16_t* out_len, size_t max_len) {
   if (!g_acm_store || !out_len) return false;
   shm::Hold hold(g_acm_store->lock);
   for (size_t i = 0; i < kAcmMaxContexts; ++i) {
@@ -7441,7 +7373,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 uint32_t w1 = 0, w2 = 0;
                 memcpy(&w1, inband.data() + 24, 4);
                 memcpy(&w2, inband.data() + 28, 4);
-                const uint16_t dtype = static_cast<uint16_t>(w1 & 0xffffu);
+                const uint32_t dtype = w1;
                 const uint8_t* raw = reinterpret_cast<const uint8_t*>(inband.data());
                 const bool fits = w2 <= kAcmMaxData && inband.size() >= 32 + w2;
                 const size_t extra = fits ? inband.size() - 32 - w2 : 0;
@@ -7462,42 +7394,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   acm_set_data(raw + 8, dtype, nullptr, 0);
                 } else if (fits) {
                   bool stored_plain = false;
-                  if (dtype == 7 && w2 >= 29) {
+                  if (dtype == 7 && w2 >= 33) {
                     const bool has_p14 = tmatch && tcnt == 1 && tt0 == 14 && tl0 == 1;
                     const uint8_t p14 = has_p14 ? raw[32 + w2 + 12] : 0;
                     uint8_t seed[32]{};
                     bool seed_hit = false;
                     const bool got_seed = acm_get_seed(raw + 8, seed, &seed_hit);
                     std::vector<uint8_t> plain;
-                    const char *hl = "", *hk = "", *ha = "";
                     if (got_seed && seed_hit &&
-                        acm_try_unwrap_dt7(raw + 8, seed, raw + payload_off, w2,
-                                           has_p14, p14, plain, &hl, &hk, &ha)) {
-                      int ascii = 1;
-                      for (size_t i = 0; i < plain.size(); ++i) {
-                        const uint8_t c = plain[i];
-                        if (i + 1 == plain.size() && c == 0) continue;
-                        if (c < 0x20 || c > 0x7e) { ascii = 0; break; }
-                      }
-                      const int nul_term = (!plain.empty() && plain.back() == 0) ? 1 : 0;
-                      logf("acm-probe dt7-aead HIT layout=%s key=%s aad=%s pt_len=%zu ascii=%d nul=%d p14=%d",
-                           hl, hk, ha, plain.size(), ascii, nul_term,
-                           has_p14 ? (p14 <= 32 ? int(p14) : -1) : -2);
+                        acm_unwrap_dt7_v2(raw + 8, seed, raw + payload_off, w2, plain)) {
+                      const int b0 = raw[payload_off] <= 16 ? int(raw[payload_off]) : -1;
+                      logf("acm-probe dt7-v2 ok b0=%d pt_len=%zu p14=%d",
+                           b0, plain.size(), has_p14 ? (p14 <= 32 ? int(p14) : -1) : -2);
                       acm_set_data(raw + 8, dtype, plain.data(), plain.size());
                       if (!plain.empty()) aks::crypto::secure_zero(plain.data(), plain.size());
                       stored_plain = true;
                     } else {
-                      int zeros = 0, prints = 0;
-                      for (size_t i = 0; i < w2; ++i) {
-                        const uint8_t c = raw[payload_off + i];
-                        if (c == 0) ++zeros;
-                        if (c >= 0x20 && c <= 0x7e) ++prints;
-                      }
-                      const int b0 = raw[payload_off] <= 16 ? int(raw[payload_off]) : -1;
-                      logf("acm-probe dt7-aead MISS ver=%u p14=%d b0=%d zeros=%d prints=%d seed_hit=%d",
-                           static_cast<unsigned>(raw[7]),
-                           has_p14 ? (p14 <= 32 ? int(p14) : -1) : -2,
-                           b0, zeros, prints, seed_hit ? 1 : 0);
+                      logf("acm-probe dt7-v2 fail w2=%u seed_hit=%d", w2, seed_hit ? 1 : 0);
                     }
                     aks::crypto::secure_zero(seed, sizeof seed);
                   }
@@ -7552,9 +7465,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 memcpy(&w1, inband.data() + 24, 4);
                 memcpy(&w2, inband.data() + 28, 4);
                 const uint32_t flag = inband.size() >= 33 ? static_cast<uint8_t>(inband[32]) : 0;
-                const uint16_t dtype = static_cast<uint16_t>(w1 & 0xffffu);
+                const uint32_t dtype = w1;
                 const uint8_t prop = static_cast<uint8_t>(w2 & 0xffu);
                 const auto* ctx_id = reinterpret_cast<const uint8_t*>(inband.data() + 8);
+                if (inband.size() > 33) {
+                  const uint8_t* ep = reinterpret_cast<const uint8_t*>(inband.data() + 33);
+                  const size_t elen = inband.size() - 33;
+                  uint32_t pt0 = 0, pl0 = 0;
+                  int pv0 = -2;
+                  if (elen >= 8) {
+                    memcpy(&pt0, ep, 4);
+                    memcpy(&pl0, ep + 4, 4);
+                    if (pl0 == 1 && elen >= 9) pv0 = ep[8] <= 32 ? int(ep[8]) : -1;
+                  }
+                  logf("acm-probe getdata-extra[%s:%d] w1=%#x w2=%#x elen=%zu t0=%u l0=%u v0=%d",
+                       acm_caller_name(), getpid(), w1, w2, elen, pt0, pl0, pv0);
+                }
                 if (dtype == 13 || dtype == 14) {
                   if (prop == 1 && inband_out == 4) {
                     const uint32_t sz = 32;
