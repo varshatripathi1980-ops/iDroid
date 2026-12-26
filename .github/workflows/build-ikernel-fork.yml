@@ -9,7 +9,9 @@ on:
       - 'kernel/callbridge.*'
       - 'kernel/iokit.cpp'
       - 'kernel/aks.*'
+      - 'kernel/aks_crypto.h'
       - 'kernel/acm.h'
+      - 'tests/host/akstest.cpp'
       - 'tests/host/callbridgetest.cpp'
       - '.github/workflows/build-ikernel-fork.yml'
 
@@ -22,13 +24,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Run callbridge host test
+      - name: Run host tests
         run: |
           mkdir -p build/host-test
           c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
             tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
             -o build/host-test/callbridgetest
           ./build/host-test/callbridgetest
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Ikernel \
+            tests/host/akstest.cpp -o build/host-test/akstest
+          ./build/host-test/akstest
 
   build:
     runs-on: ubuntu-24.04
