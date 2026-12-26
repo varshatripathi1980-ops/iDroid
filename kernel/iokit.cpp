@@ -7185,6 +7185,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 const uint32_t flag = inband.size() >= 33 ? static_cast<uint8_t>(inband[32]) : 0;
                 logf("acm-probe getdata cmd=0x29 in=%zu out=%u w1=%u w2=%u flag=%u",
                      inband.size(), inband_out, w1, w2, flag);
+                if (w1 == 13 && w2 == 1 && inband_out == 4) {
+                  const uint32_t sz = 32;
+                  obytes.assign(4, 0);
+                  memcpy(obytes.data(), &sz, 4);
+                  logf("acm-probe getdata(13,1) -> size=%u", sz);
+                  break;
+                }
+                if (w1 == 13 && inband_out >= 32) {
+                  obytes.assign(inband_out, 0);
+                  if (getrandom(obytes.data(), 32, 0) != 32) {
+                    out.ret = kIOReturnNoResources;
+                    return true;
+                  }
+                  inband_out = 32;
+                  logf("acm-probe getdata(13,%u) -> 32B", w2);
+                  break;
+                }
               }
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
