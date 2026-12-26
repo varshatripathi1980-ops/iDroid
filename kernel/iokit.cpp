@@ -7140,9 +7140,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
-            case 0x1a: case 0x2c:
-              // Probe: accept 0-output ACM environment/context commands (0x1a, 0x2c) so we can
-              // observe what Settings -> Face ID & Passcode -> Turn Passcode On calls next.
+            case 0x1a: case 0x28: case 0x2c:
+              // Probe: accept 0-output ACM environment/context commands (0x1a, 0x28 SetData, 0x2c SetEnvVar).
               logf("acm-probe handled cmd=%#x in=%zu -> ok", static_cast<uint8_t>(inband[4]), inband.size());
               inband_out = 0;
               break;
@@ -7176,7 +7175,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               obytes.assign(4, 0);
               break;
             case 0x03: {
-              if (!acm::device_owner_policy(inband.data(), inband.size())) {
+              char pol[64] = {};
+              if (inband.size() > 24) {
+                size_t n = 0;
+                for (size_t i = 24; i < inband.size() && n + 1 < sizeof pol; ++i) {
+                  uint8_t ch = static_cast<uint8_t>(inband[i]);
+                  if (ch == 0) break;
+                  if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                      (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-')
+                    pol[n++] = static_cast<char>(ch);
+                  else {
+                    pol[n++] = '?';
+                    break;
+                  }
+                }
+              }
+              const bool is_owner = acm::device_owner_policy(inband.data(), inband.size());
+              logf("acm-probe verify-policy='%s' owner=%d in=%zu", pol, is_owner ? 1 : 0, inband.size());
+              if (!is_owner) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }
