@@ -141,6 +141,17 @@ inline bool device_owner_policy(const void* request, size_t size) {
   return memchr(name, 0, size - kName) && !strncmp(name, kPrefix, sizeof kPrefix - 1);
 }
 
+// Stolen Device Protection ratchet check sent by iOS Settings -> Face ID & Passcode.
+// On a device with no passcode set, returning kUnsatisfiedPasscode lets coreauthd report
+// LAErrorPasscodeNotSet rather than failing with kIOReturnUnsupported.
+inline bool ratchet_policy(const void* request, size_t size) {
+  constexpr size_t kName = 8 + 16;
+  constexpr char kNameStr[] = "BiometricRatchetAuthentication";
+  if (size <= kName + sizeof kNameStr - 1) return false;
+  const auto* name = static_cast<const char*>(request) + kName;
+  return memchr(name, 0, size - kName) && !strcmp(name, kNameStr);
+}
+
 // GetEnvironmentVariable (command 0x19): header (8 bytes) followed by the variable's u32
 // id. On macOS, SecurityAgent queries variables 16 and 20 at login for preboot/SmartCard
 // token credentials; answering them with 4 zero bytes makes SecurityAgent treat "" as a

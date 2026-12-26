@@ -7191,8 +7191,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 }
               }
               const bool is_owner = acm::device_owner_policy(inband.data(), inband.size());
-              logf("acm-probe verify-policy='%s' owner=%d in=%zu", pol, is_owner ? 1 : 0, inband.size());
-              if (!is_owner) {
+              const bool is_ratchet = acm::ratchet_policy(inband.data(), inband.size());
+              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d in=%zu",
+                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, inband.size());
+              if (!is_owner && !is_ratchet) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }
