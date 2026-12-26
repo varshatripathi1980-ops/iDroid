@@ -4253,7 +4253,9 @@ constexpr size_t kAcmMaxData = 256;
 struct AcmSlot {
   uint32_t type;
   uint16_t len;
+  uint16_t raw_v2_len;
   uint8_t data[kAcmMaxData];
+  uint8_t raw_v2[kAcmMaxData];
 };
 
 struct AcmContext {
@@ -4309,8 +4311,9 @@ void acm_delete_ctx(const uint8_t id[16]) {
   }
 }
 
-void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size_t len) {
-  if (!g_acm_store || len > kAcmMaxData) return;
+void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size_t len,
+                  const uint8_t* raw_v2 = nullptr, size_t raw_v2_len = 0) {
+  if (!g_acm_store || len > kAcmMaxData || raw_v2_len > kAcmMaxData) return;
   shm::Hold hold(g_acm_store->lock);
   AcmContext* found = nullptr;
   for (size_t i = 0; i < kAcmMaxContexts; ++i) {
@@ -4341,8 +4344,12 @@ void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size
       if (len == 0) {
         acm_zero(&found->slots[s], sizeof found->slots[s]);
       } else {
+        acm_zero(found->slots[s].data, sizeof found->slots[s].data);
+        acm_zero(found->slots[s].raw_v2, sizeof found->slots[s].raw_v2);
         found->slots[s].len = static_cast<uint16_t>(len);
         memcpy(found->slots[s].data, data, len);
+        found->slots[s].raw_v2_len = static_cast<uint16_t>(raw_v2_len);
+        if (raw_v2 && raw_v2_len) memcpy(found->slots[s].raw_v2, raw_v2, raw_v2_len);
       }
       return;
     }
@@ -4353,6 +4360,8 @@ void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size
       found->slots[s].type = type;
       found->slots[s].len = static_cast<uint16_t>(len);
       memcpy(found->slots[s].data, data, len);
+      found->slots[s].raw_v2_len = static_cast<uint16_t>(raw_v2_len);
+      if (raw_v2 && raw_v2_len) memcpy(found->slots[s].raw_v2, raw_v2, raw_v2_len);
       return;
     }
   }
@@ -4447,16 +4456,20 @@ bool acm_unwrap_dt7_v2(const uint8_t ctx_id[16], const uint8_t seed[32],
   return false;
 }
 
-bool acm_get_data(const uint8_t id[16], uint32_t type, uint8_t* out_data, uint16_t* out_len, size_t max_len) {
+bool acm_get_data(const uint8_t id[16], uint32_t type, bool want_v2,
+                  uint8_t* out_data, uint16_t* out_len, size_t max_len) {
   if (!g_acm_store || !out_len) return false;
   shm::Hold hold(g_acm_store->lock);
   for (size_t i = 0; i < kAcmMaxContexts; ++i) {
     if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
       for (size_t s = 0; s < kAcmMaxSlots; ++s) {
-        if (g_acm_store->ctx[i].slots[s].len > 0 && g_acm_store->ctx[i].slots[s].type == type) {
-          const uint16_t len = g_acm_store->ctx[i].slots[s].len;
+        const auto& sl = g_acm_store->ctx[i].slots[s];
+        if (sl.len > 0 && sl.type == type) {
+          const bool use_raw = want_v2 && sl.raw_v2_len > 0;
+          const uint16_t len = use_raw ? sl.raw_v2_len : sl.len;
+          const uint8_t* src = use_raw ? sl.raw_v2 : sl.data;
           *out_len = len;
-          if (out_data && max_len >= len) memcpy(out_data, g_acm_store->ctx[i].slots[s].data, len);
+          if (out_data && max_len >= len) memcpy(out_data, src, len);
           return true;
         }
       }
@@ -7404,9 +7417,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                     if (got_seed && seed_hit &&
                         acm_unwrap_dt7_v2(raw + 8, seed, raw + payload_off, w2, plain)) {
                       const int b0 = raw[payload_off] <= 16 ? int(raw[payload_off]) : -1;
-                      logf("acm-probe dt7-v2 ok b0=%d pt_len=%zu p14=%d",
-                           b0, plain.size(), has_p14 ? (p14 <= 32 ? int(p14) : -1) : -2);
-                      acm_set_data(raw + 8, dtype, plain.data(), plain.size());
+                      logf("acm-probe dt7-v2 ok b0=%d pt_len=%zu raw_len=%u p14=%d",
+                           b0, plain.size(), w2, has_p14 ? (p14 <= 32 ? int(p14) : -1) : -2);
+                      acm_set_data(raw + 8, dtype, plain.data(), plain.size(),
+                                   raw + payload_off, w2);
                       if (!plain.empty()) aks::crypto::secure_zero(plain.data(), plain.size());
                       stored_plain = true;
                     } else {
@@ -7468,6 +7482,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 const uint32_t dtype = w1;
                 const uint8_t prop = static_cast<uint8_t>(w2 & 0xffu);
                 const auto* ctx_id = reinterpret_cast<const uint8_t*>(inband.data() + 8);
+                bool want_v2 = false;
                 if (inband.size() > 33) {
                   const uint8_t* ep = reinterpret_cast<const uint8_t*>(inband.data() + 33);
                   const size_t elen = inband.size() - 33;
@@ -7476,10 +7491,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   if (elen >= 8) {
                     memcpy(&pt0, ep, 4);
                     memcpy(&pl0, ep + 4, 4);
-                    if (pl0 == 1 && elen >= 9) pv0 = ep[8] <= 32 ? int(ep[8]) : -1;
+                    if (pl0 == 1 && elen >= 9) {
+                      pv0 = ep[8] <= 32 ? int(ep[8]) : -1;
+                      if (pt0 == 14 && ep[8] == 2) want_v2 = true;
+                    }
                   }
-                  logf("acm-probe getdata-extra[%s:%d] w1=%#x w2=%#x elen=%zu t0=%u l0=%u v0=%d",
-                       acm_caller_name(), getpid(), w1, w2, elen, pt0, pl0, pv0);
+                  logf("acm-probe getdata-extra[%s:%d] w1=%#x w2=%#x elen=%zu t0=%u l0=%u v0=%d want_v2=%d",
+                       acm_caller_name(), getpid(), w1, w2, elen, pt0, pl0, pv0, want_v2 ? 1 : 0);
                 }
                 if (dtype == 13 || dtype == 14) {
                   if (prop == 1 && inband_out == 4) {
@@ -7504,9 +7522,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 }
                 uint16_t slen = 0;
                 uint8_t sbuf[kAcmMaxData];
-                const bool found = acm_get_data(ctx_id, dtype, sbuf, &slen, sizeof sbuf);
-                logf("acm-probe getdata[%s:%d] cmd=0x29 in=%zu out=%u w1=%u(dt=%u) w2=%u(p=%u) flag=%u found=%d len=%u",
-                     acm_caller_name(), getpid(), inband.size(), inband_out, w1, dtype, w2, prop, flag, found ? 1 : 0, slen);
+                const bool found = acm_get_data(ctx_id, dtype, want_v2, sbuf, &slen, sizeof sbuf);
+                logf("acm-probe getdata[%s:%d] cmd=0x29 in=%zu out=%u w1=%u(dt=%u) w2=%u(p=%u) flag=%u v2=%d found=%d len=%u",
+                     acm_caller_name(), getpid(), inband.size(), inband_out, w1, dtype, w2, prop, flag, want_v2 ? 1 : 0, found ? 1 : 0, slen);
                 if (found) {
                   if (prop == 1 && inband_out >= 4) {
                     const uint32_t sz = slen;
