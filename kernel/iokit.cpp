@@ -4358,12 +4358,13 @@ void acm_set_data(const uint8_t id[16], uint16_t type, const uint8_t* data, size
   }
 }
 
-bool acm_get_seed(const uint8_t id[16], uint8_t out_seed[32]) {
+bool acm_get_seed(const uint8_t id[16], uint8_t out_seed[32], bool* out_hit = nullptr) {
   if (!g_acm_store) return false;
   shm::Hold hold(g_acm_store->lock);
   for (size_t i = 0; i < kAcmMaxContexts; ++i) {
     if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
       memcpy(out_seed, g_acm_store->ctx[i].seed, 32);
+      if (out_hit) *out_hit = true;
       return true;
     }
   }
@@ -4372,7 +4373,54 @@ bool acm_get_seed(const uint8_t id[16], uint8_t out_seed[32]) {
     g_acm_store->has_fallback_seed = true;
   }
   memcpy(out_seed, g_acm_store->fallback_seed, 32);
+  if (out_hit) *out_hit = false;
   return true;
+}
+
+const char* acm_caller_name() {
+  const char* slash = strrchr(g_exe_path, '/');
+  return slash ? slash + 1 : g_exe_path;
+}
+
+// Tests whether [p, p + len) is an exact { u32 count; count * { u32 type, u32 plen, val[plen] } }
+// parameter block (no secret bytes returned or logged).
+bool acm_match_params(const uint8_t* p, size_t len, uint32_t* out_cnt, uint32_t* out_t0,
+                      uint32_t* out_l0, bool u8_cnt = false) {
+  size_t off = u8_cnt ? 1 : 4;
+  if (!p || len < off) return false;
+  uint32_t cnt = 0;
+  if (u8_cnt) cnt = p[0];
+  else memcpy(&cnt, p, 4);
+  if (cnt > 8) return false;
+  uint32_t t0 = 0, l0 = 0;
+  for (uint32_t i = 0; i < cnt; ++i) {
+    if (len - off < 8) return false;
+    uint32_t type = 0, plen = 0;
+    memcpy(&type, p + off, 4);
+    memcpy(&plen, p + off + 4, 4);
+    off += 8;
+    if (plen > 256 || plen > len - off) return false;
+    if (i == 0) { t0 = type; l0 = plen; }
+    off += plen;
+  }
+  if (off != len) return false;
+  if (out_cnt) *out_cnt = cnt;
+  if (out_t0) *out_t0 = t0;
+  if (out_l0) *out_l0 = l0;
+  return true;
+}
+
+void acm_zero_mask(const uint8_t* p, size_t len, char* out, size_t out_sz) {
+  const size_t n = std::min(len, std::min(size_t{20}, out_sz ? out_sz - 1 : size_t{0}));
+  for (size_t i = 0; i < n; ++i) out[i] = p[i] == 0 ? '0' : (p[i] == 1 ? '1' : '.');
+  if (out_sz) out[n] = '\0';
+}
+
+int acm_small_u32(const uint8_t* p, size_t len, size_t off) {
+  if (len < off + 4) return -1;
+  uint32_t v = 0;
+  memcpy(&v, p + off, 4);
+  return v <= 64 ? static_cast<int>(v) : -1;
 }
 
 bool acm_get_data(const uint8_t id[16], uint16_t type, uint8_t* out_data, uint16_t* out_len, size_t max_len) {
@@ -6569,13 +6617,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           show = g_other_logs.fetch_add(1, std::memory_order_relaxed) < 400;
         if (show) {
           if (cls == "AppleKeyStore") {
-            logf("aks-probe sel=%u type=%u in=%zu/%zu out=%u/%u/%llu",
-                 selector, cn.type, inputs.size(), inband.size(),
-                 scalar_out, inband_out, (unsigned long long)ool_out);
+            logf("aks-probe[%s:%d] sel=%u type=%u in=%zu/%zu out=%u/%u/%llu s0=%#llx",
+                 acm_caller_name(), getpid(), selector, cn.type, inputs.size(), inband.size(),
+                 scalar_out, inband_out, (unsigned long long)ool_out,
+                 !inputs.empty() ? (unsigned long long)inputs[0] : 0ull);
           } else {
             const uint32_t cmd = inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0;
-            logf("acm-probe sel=%u cmd=%#x in=%zu out=%u/%u",
-                 selector, cmd, inband.size(), scalar_out, inband_out);
+            logf("acm-probe[%s:%d] sel=%u cmd=%#x in=%zu out=%u/%u",
+                 acm_caller_name(), getpid(), selector, cmd, inband.size(), scalar_out, inband_out);
           }
         }
       }
@@ -7301,13 +7350,40 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 memcpy(&w1, inband.data() + 24, 4);
                 memcpy(&w2, inband.data() + 28, 4);
                 const uint16_t dtype = static_cast<uint16_t>(w1 & 0xffffu);
-                if (w2 == 0) {
-                  acm_set_data(reinterpret_cast<const uint8_t*>(inband.data() + 8), dtype, nullptr, 0);
-                } else if (w2 <= kAcmMaxData && inband.size() >= 32 + w2) {
-                  acm_set_data(reinterpret_cast<const uint8_t*>(inband.data() + 8), dtype,
-                               reinterpret_cast<const uint8_t*>(inband.data() + 32), w2);
+                const uint8_t* raw = reinterpret_cast<const uint8_t*>(inband.data());
+                const bool fits = w2 <= kAcmMaxData && inband.size() >= 32 + w2;
+                const size_t extra = fits ? inband.size() - 32 - w2 : 0;
+                uint32_t hcnt = 0, ht0 = 0, hl0 = 0, tcnt = 0, tt0 = 0, tl0 = 0;
+                uint32_t hcnt8 = 0, ht08 = 0, hl08 = 0, tcnt8 = 0, tt08 = 0, tl08 = 0;
+                const bool hmatch = fits && acm_match_params(raw + 32, extra, &hcnt, &ht0, &hl0, false);
+                const bool tmatch = fits && acm_match_params(raw + 32 + w2, extra, &tcnt, &tt0, &tl0, false);
+                const bool hmatch8 = fits && acm_match_params(raw + 32, extra, &hcnt8, &ht08, &hl08, true);
+                const bool tmatch8 = fits && acm_match_params(raw + 32 + w2, extra, &tcnt8, &tt08, &tl08, true);
+                char hmask[24] = {}, tmask[24] = {};
+                if (fits && extra > 0) {
+                  acm_zero_mask(raw + 32, extra, hmask, sizeof hmask);
+                  acm_zero_mask(raw + 32 + w2, extra, tmask, sizeof tmask);
                 }
-                logf("acm-probe setdata cmd=0x28 in=%zu w1=%u w2=%u -> ok", inband.size(), w1, w2);
+                const bool use_hdr = fits && extra > 0 && !tmatch && !tmatch8 && (hmatch || hmatch8);
+                const size_t payload_off = use_hdr ? (32 + extra) : 32;
+                if (w2 == 0) {
+                  acm_set_data(raw + 8, dtype, nullptr, 0);
+                } else if (fits) {
+                  acm_set_data(raw + 8, dtype, raw + payload_off, w2);
+                }
+                logf("acm-probe setdata[%s:%d] in=%zu w1=%u w2=%u extra=%zu off=%zu "
+                     "h=%d(%u,%u,%u) t=%d(%u,%u,%u) h8=%d(%u,%u,%u) t8=%d(%u,%u,%u) "
+                     "hmask=%s tmask=%s hu=%d/%d/%d tu=%d/%d/%d",
+                     acm_caller_name(), getpid(), inband.size(), w1, w2, extra, payload_off,
+                     hmatch ? 1 : 0, hcnt, ht0, hl0, tmatch ? 1 : 0, tcnt, tt0, tl0,
+                     hmatch8 ? 1 : 0, hcnt8, ht08, hl08, tmatch8 ? 1 : 0, tcnt8, tt08, tl08,
+                     hmask, tmask,
+                     fits ? acm_small_u32(raw + 32, extra, 0) : -1,
+                     fits ? acm_small_u32(raw + 32, extra, 4) : -1,
+                     fits ? acm_small_u32(raw + 32, extra, 8) : -1,
+                     fits ? acm_small_u32(raw + 32 + w2, extra, 0) : -1,
+                     fits ? acm_small_u32(raw + 32 + w2, extra, 4) : -1,
+                     fits ? acm_small_u32(raw + 32 + w2, extra, 8) : -1);
               } else {
                 logf("acm-probe handled cmd=%#x in=%zu -> ok", cmd, inband.size());
               }
@@ -7357,20 +7433,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   }
                   if (prop == 0 && inband_out >= 32) {
                     obytes.assign(32, 0);
-                    if (!acm_get_seed(ctx_id, reinterpret_cast<uint8_t*>(obytes.data()))) {
+                    bool hit = false;
+                    if (!acm_get_seed(ctx_id, reinterpret_cast<uint8_t*>(obytes.data()), &hit)) {
                       out.ret = kIOReturnNoResources;
                       return true;
                     }
                     inband_out = 32;
-                    logf("acm-probe getdata(%u,0) -> 32B", dtype);
+                    logf("acm-probe getdata[%s:%d](%u,0) -> 32B hit=%d",
+                         acm_caller_name(), getpid(), dtype, hit ? 1 : 0);
                     break;
                   }
                 }
                 uint16_t slen = 0;
                 uint8_t sbuf[kAcmMaxData];
                 const bool found = acm_get_data(ctx_id, dtype, sbuf, &slen, sizeof sbuf);
-                logf("acm-probe getdata cmd=0x29 in=%zu out=%u w1=%u(dt=%u) w2=%u(p=%u) flag=%u found=%d len=%u",
-                     inband.size(), inband_out, w1, dtype, w2, prop, flag, found ? 1 : 0, slen);
+                logf("acm-probe getdata[%s:%d] cmd=0x29 in=%zu out=%u w1=%u(dt=%u) w2=%u(p=%u) flag=%u found=%d len=%u",
+                     acm_caller_name(), getpid(), inband.size(), inband_out, w1, dtype, w2, prop, flag, found ? 1 : 0, slen);
                 if (found) {
                   if (prop == 1 && inband_out >= 4) {
                     const uint32_t sz = slen;
