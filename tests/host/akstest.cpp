@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../../kernel/aks.h"
+#include "../../kernel/passcode.h"
 
 static int failures;
 
@@ -1145,6 +1146,100 @@ int main() {
               crypto::aes256_gcm_open(key, iv16, 16, nullptr, 0, ct7, 7, tag16, pt7) &&
               memcmp(pt7, msg, 7) == 0,
           "AES-256-GCM 16-byte IV round-trip");
+  }
+
+  // PBKDF2-HMAC-SHA256 known vectors (c=1 and c=4096).
+  {
+    const uint8_t pw[] = "password";
+    const uint8_t salt[] = "salt";
+    const uint8_t want_c1[32] = {
+        0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37,
+        0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b};
+    const uint8_t want_c4096[32] = {
+        0xc5, 0xe4, 0x78, 0xd5, 0x92, 0x88, 0xc8, 0x41, 0xaa, 0x53, 0x0d, 0xb6, 0x84, 0x5c, 0x4c, 0x8d,
+        0x96, 0x28, 0x93, 0xa0, 0x01, 0xce, 0x4e, 0x11, 0xa4, 0x96, 0x38, 0x73, 0xaa, 0x98, 0x13, 0x4a};
+    uint8_t got[32]{};
+    check(passcode::pbkdf2_sha256_32(pw, 8, salt, 4, 1, got) && memcmp(got, want_c1, 32) == 0,
+          "PBKDF2-HMAC-SHA256 c=1 vector");
+    check(passcode::pbkdf2_sha256_32(pw, 8, salt, 4, 4096, got) && memcmp(got, want_c4096, 32) == 0,
+          "PBKDF2-HMAC-SHA256 c=4096 vector");
+  }
+
+  // Software passcode state persistence, DER encoding, backoff, and tamper rejection.
+  {
+    const std::string dir = std::string(std::filesystem::temp_directory_path().string()) +
+                            "/idroid-passcode-test-" + std::to_string(getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string path = dir + "/passcode.state";
+
+    passcode::State st{};
+    st.enabled = 1;
+    std::vector<uint8_t> der;
+    passcode::encode_device_state_der(st, 0, der);
+    const uint8_t want_disabled[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+    check(der.size() == sizeof want_disabled && memcmp(der.data(), want_disabled, sizeof want_disabled) == 0,
+          "passcode disabled DER is {sls:3}");
+    check(passcode::get_lock_state_bits(st) == (2u | 4u), "disabled lock state bits are 2|4");
+
+    const uint8_t pin1[] = "123456";
+    const uint8_t pin2[] = "654321";
+    st.has_passcode = 1;
+    st.locked = 1;
+    st.iterations = 1024;
+    check(passcode::make_verifier(pin1, 6, st.salt, st.verifier, st.iterations), "make_verifier");
+    check(passcode::check_verifier(pin1, 6, st.salt, st.verifier, st.iterations), "check_verifier accepts right pin");
+    check(!passcode::check_verifier(pin2, 6, st.salt, st.verifier, st.iterations), "check_verifier rejects wrong pin");
+    check(passcode::save_to_file(path, st), "save passcode.state");
+
+    passcode::State loaded{};
+    loaded.enabled = 1;
+    check(passcode::load_from_file(path, loaded) == key_store::LoadResult::kOk, "reload passcode.state");
+    check(loaded.has_passcode == 1 && loaded.iterations == 1024 &&
+              passcode::check_verifier(pin1, 6, loaded.salt, loaded.verifier, loaded.iterations),
+          "reloaded passcode verifies identically");
+    loaded.locked = 1;
+    loaded.failed_attempts = 5;
+    loaded.lockout_until_ns = 61000000000ull;
+    passcode::encode_device_state_der(loaded, 1000000000ull, der);
+    check(der.size() > 12 && der[0] == 0x31, "locked passcode DER is non-empty SET");
+    check(passcode::get_lock_state_bits(loaded) == (1u | 4u), "locked state bits are 1|4");
+    loaded.locked = 0;
+    check(passcode::get_lock_state_bits(loaded) == 4u, "unlocked state bits are 4");
+    check(passcode::pause_seconds(4) == 0 && passcode::pause_seconds(5) == 60 &&
+              passcode::pause_seconds(6) == 300 && passcode::pause_seconds(8) == 900 &&
+              passcode::pause_seconds(12) == 3600,
+          "passcode backoff schedule");
+
+    // Corrupt checksum fails closed.
+    FILE* f = fopen(path.c_str(), "r+b");
+    check(f != nullptr, "open passcode.state for tamper test");
+    if (f) {
+      fseek(f, 75, SEEK_SET);
+      uint8_t b = 0x55;
+      fwrite(&b, 1, 1, f);
+      fclose(f);
+    }
+    passcode::State bad{};
+    check(passcode::load_from_file(path, bad) == key_store::LoadResult::kMalformed,
+          "corrupted passcode.state returns kMalformed");
+    bad.enabled = 1;
+    bad.load_failed = 1;
+    check(passcode::get_lock_state_bits(bad) == (1u | 4u), "load_failed fails closed as locked");
+
+    // Removal deletes file.
+    passcode::clear_secret(st);
+    check(passcode::save_to_file(path, st) && !std::filesystem::exists(path),
+          "clearing passcode deletes passcode.state");
+
+    // Packed password extraction.
+    const uint8_t packed[] = {1, 0, 0, 0, 4, 0, 0, 0, '1', '2', '3', '4'};
+    const uint8_t* item = nullptr;
+    size_t ilen = 0;
+    passcode::first_packed_item(packed, sizeof packed, &item, &ilen);
+    check(item != nullptr && ilen == 4 && memcmp(item, "1234", 4) == 0, "first_packed_item extracts pin");
+    std::filesystem::remove_all(dir, ec);
   }
 
   if (failures) {

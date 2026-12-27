@@ -34,6 +34,11 @@ extern bool g_adaptive_phase;
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.
 extern bool g_dynamic_island;
+// --allow-passcode: enables software Lock Screen passcode persistence outside files/root
+// (passed only when Android's Lock Screen setting is on and not in safe boot).
+extern bool g_allow_passcode;
+// Loads <root_parent>/passcode.state (or <scratch>/passcode.state) into shm before the first fork.
+void init_passcode(const char* root, const char* scratch = nullptr);
 // Includes the firmware's native island even without --dynamic-island.
 bool has_dynamic_island();
 

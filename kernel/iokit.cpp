@@ -35,6 +35,7 @@
 
 #include "aks.h"
 #include "acm.h"
+#include "passcode.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "carplay_touch.h"
@@ -74,6 +75,7 @@ int g_glass_lead_us = -1;
 bool g_frame_pace = true;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
+bool g_allow_passcode = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -3383,6 +3385,8 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
 
 namespace { void reset_hid_after_fork(); }
 
+void reset_passcode_after_fork();
+
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
@@ -3404,6 +3408,7 @@ void reset_after_fork() {
   new (&g_iter_lock) std::mutex();
   g_matching.clear();
   g_interest.clear();
+  reset_passcode_after_fork();
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
@@ -4275,6 +4280,175 @@ struct AcmStore {
 };
 
 AcmStore* g_acm_store;
+
+struct PasscodeShm {
+  shm::Lock lock;
+  std::atomic<uint32_t> generation;
+  char path[PATH_MAX];
+  passcode::State state;
+};
+PasscodeShm* g_passcode;
+
+struct __attribute__((packed)) PasscodeInterestBody {
+  uint32_t content_size, notification_type;
+  uint64_t refs[8];
+  uint32_t message;
+  uint64_t argument;
+};
+struct PasscodeInterestClient {
+  uint64_t notifier;
+  uint32_t generation;
+  uint64_t refs[8];
+};
+std::mutex g_passcode_lock;
+std::vector<PasscodeInterestClient> g_passcode_clients;
+bool g_passcode_watching = false;
+
+void reset_passcode_after_fork() {
+  new (&g_passcode_lock) std::mutex();
+  g_passcode_clients.clear();
+  g_passcode_watching = false;
+}
+
+uint64_t passcode_now_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void* passcode_watch_main(void* arg) {
+  uint32_t seen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+  while (g_passcode) {
+    shm::wait(&g_passcode->generation, seen, -1);
+    std::lock_guard<std::mutex> hold(g_passcode_lock);
+    const uint32_t now = g_passcode->generation.load(std::memory_order_acquire);
+    if (now == seen) continue;
+    seen = now;
+    std::erase_if(g_passcode_clients, [&](PasscodeInterestClient& c) {
+      if (c.generation == now) return false;
+      c.generation = now;
+      PasscodeInterestBody body{};
+      body.content_size = sizeof body.message + sizeof body.argument;
+      body.notification_type = 160;  // kIOServiceMessageNotificationType
+      memcpy(body.refs, c.refs, sizeof body.refs);
+      body.message = passcode::kMessageLockStateChanged;
+      return !ipc::io_interest_notify(c.notifier, 53, &body, sizeof body);
+    });
+  }
+  return nullptr;
+}
+
+uint64_t passcode_add_interest(uint64_t port, const uint64_t refs[8], uint64_t kobj_data) {
+  if (!g_passcode) return 0;
+  uint64_t notifier = ipc::io_interest_create(port, kobj_data);
+  if (!notifier) return 0;
+  std::lock_guard<std::mutex> hold(g_passcode_lock);
+  const uint32_t gen = g_passcode->generation.load(std::memory_order_acquire);
+  PasscodeInterestClient c{notifier, gen, {}};
+  memcpy(c.refs, refs, sizeof c.refs);
+  g_passcode_clients.push_back(c);
+  if (!g_passcode_watching) {
+    g_passcode_watching = true;
+    pthread_t th;
+    pthread_create(&th, nullptr, passcode_watch_main,
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(gen)));
+    pthread_detach(th);
+  }
+  return notifier;
+}
+
+void passcode_notify() {
+  if (!g_passcode) return;
+  g_passcode->generation.fetch_add(1, std::memory_order_release);
+  shm::futex_wake_all(&g_passcode->generation);
+}
+
+passcode::State passcode_snapshot() {
+  passcode::State st{};
+  if (!g_passcode) return st;
+  shm::Hold hold(g_passcode->lock);
+  st = g_passcode->state;
+  return st;
+}
+
+int32_t passcode_verify(const uint8_t* code, size_t len, bool count_empty_as_wrong = false) {
+  if (!g_passcode) return passcode::kReturnUnsupported;
+  passcode::State snap{};
+  {
+    shm::Hold hold(g_passcode->lock);
+    snap = g_passcode->state;
+  }
+  if (!snap.enabled) return passcode::kReturnUnsupported;
+  if (snap.load_failed) return passcode::kReturnIoError;
+  if (!snap.has_passcode) return passcode::kReturnSuccess;
+  if (!code || len == 0) return count_empty_as_wrong ? passcode::kReturnWrongPasscode : passcode::kReturnWrongPasscode;
+  const uint64_t now = passcode_now_ns();
+  if (now < snap.lockout_until_ns) {
+    logf("aks-passcode verify -> wait (%llu s)",
+         (unsigned long long)((snap.lockout_until_ns - now + 999999999ull) / 1000000000ull));
+    return passcode::kReturnPasscodeWait;
+  }
+  const bool ok = passcode::check_verifier(code, len, snap.salt, snap.verifier, snap.iterations);
+  bool changed = false;
+  {
+    shm::Hold hold(g_passcode->lock);
+    auto& s = g_passcode->state;
+    if (ok) {
+      if (s.failed_attempts != 0 || s.lockout_until_ns != 0) {
+        s.failed_attempts = 0;
+        s.lockout_until_ns = 0;
+        (void)passcode::save_to_file(g_passcode->path, s);
+        changed = true;
+      }
+    } else {
+      ++s.failed_attempts;
+      const uint64_t wait_s = passcode::pause_seconds(s.failed_attempts);
+      s.lockout_until_ns = wait_s ? (passcode_now_ns() + wait_s * 1000000000ull) : 0;
+      (void)passcode::save_to_file(g_passcode->path, s);
+      changed = true;
+      logf("aks-passcode verify -> wrong (failed=%u wait=%llu s)",
+           s.failed_attempts, (unsigned long long)wait_s);
+    }
+  }
+  if (changed) passcode_notify();
+  return ok ? passcode::kReturnSuccess : passcode::kReturnWrongPasscode;
+}
+
+int32_t passcode_lock() {
+  if (!g_passcode) return passcode::kReturnUnsupported;
+  bool changed = false;
+  {
+    shm::Hold hold(g_passcode->lock);
+    if (!g_passcode->state.enabled) return passcode::kReturnUnsupported;
+    if (g_passcode->state.has_passcode && !g_passcode->state.locked) {
+      g_passcode->state.locked = 1;
+      changed = true;
+    }
+  }
+  if (changed) {
+    logf("aks-passcode lock -> locked");
+    passcode_notify();
+  }
+  return passcode::kReturnSuccess;
+}
+
+int32_t passcode_unlock(const uint8_t* code, size_t len) {
+  const int32_t r = passcode_verify(code, len);
+  if (r != passcode::kReturnSuccess) return r;
+  bool changed = false;
+  {
+    shm::Hold hold(g_passcode->lock);
+    if (g_passcode->state.locked) {
+      g_passcode->state.locked = 0;
+      changed = true;
+    }
+  }
+  if (changed) {
+    logf("aks-passcode unlock -> unlocked");
+    passcode_notify();
+  }
+  return passcode::kReturnSuccess;
+}
 
 void acm_zero(void* p, size_t n) {
   volatile uint8_t* b = static_cast<volatile uint8_t*>(p);
@@ -6085,6 +6259,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
+      if (node >= 0 && g_nodes[node].cls == "AppleKeyStore" && type == "IOGeneralInterest" &&
+          g_passcode && g_allow_passcode) {
+        uint64_t notifier = passcode_add_interest(rq.ports[0], refs, static_cast<uint64_t>(node));
+        if (!notifier) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        out.ports.push_back(0);
+        out.reply_notifier = notifier;
+        return true;
+      }
       out.ports.push_back(iterator_port({}));
       return true;
     }
@@ -7226,11 +7411,193 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const uint8_t command = static_cast<uint8_t>(inband[kCommand]);
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
+      } else if (cls == "AppleKeyStore" && selector == 3 && g_allow_passcode) {
+        // aks_save_bag: software state is already persisted at <root_parent>/passcode.state.
+        static constexpr char kMarker[] = "idroid";
+        if (inband_out >= sizeof kMarker - 1) {
+          inband_out = sizeof kMarker - 1;
+          memcpy(obytes.data(), kMarker, inband_out);
+        } else {
+          inband_out = 0;
+        }
+      } else if (cls == "AppleKeyStore" && selector == 4) {
+        // aks_keybag_release(handle)
+        inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
-        // has been unlocked since boot 4. A phone without a passcode: its keybag is open
-        // from boot on (what waits for "first unlock" goes ahead).
-        oscal[0] = 2 | 4;
+        // has been unlocked since boot 4.
+        oscal[0] = passcode::get_lock_state_bits(passcode_snapshot());
+      } else if (cls == "AppleKeyStore" && (selector == 8 || selector == 32 || selector == 13)) {
+        // aks_lock_device (8/32) / aks_keybag_lock (13)
+        if (!g_allow_passcode) { out.ret = kIOReturnUnsupported; return true; }
+        out.ret = passcode_lock();
+        if (out.ret) return true;
+        inband_out = 0;
+      } else if (cls == "AppleKeyStore" && (selector == 9 || selector == 12)) {
+        // aks_unlock_device (9) / aks_keybag_unlock (12)
+        if (!g_allow_passcode) { out.ret = kIOReturnUnsupported; return true; }
+        std::vector<uint8_t> secret;
+        if (scalars.size() >= 3 && scalars[1] != 0 && scalars[2] > 0 &&
+            scalars[2] <= passcode::kMaxPasscodeLen &&
+            vm::range_in_guest(scalars[1], static_cast<size_t>(scalars[2]))) {
+          secret.resize(static_cast<size_t>(scalars[2]));
+          if (!trap::copy_in(secret.data(), scalars[1], secret.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          if (secret.size() == 16) {
+            uint8_t plain[kAcmMaxData];
+            uint16_t plen = 0;
+            if (acm_get_data(secret.data(), 7, false, plain, &plen, sizeof plain) && plen > 0) {
+              secret.assign(plain, plain + plen);
+              aks::crypto::secure_zero(plain, sizeof plain);
+            }
+          }
+        } else if (!inband.empty() && inband.size() <= passcode::kMaxPasscodeLen) {
+          secret.assign(inband.begin(), inband.end());
+          if (secret.size() == 16) {
+            uint8_t plain[kAcmMaxData];
+            uint16_t plen = 0;
+            if (acm_get_data(secret.data(), 7, false, plain, &plen, sizeof plain) && plen > 0) {
+              secret.assign(plain, plain + plen);
+              aks::crypto::secure_zero(plain, sizeof plain);
+            }
+          }
+        }
+        const int32_t r = passcode_unlock(secret.data(), secret.size());
+        if (!secret.empty()) aks::crypto::secure_zero(secret.data(), secret.size());
+        logf("aks-passcode sel=%u unlock len=%zu -> %#x", selector, secret.size(), r);
+        if (r) { out.ret = r; return true; }
+        inband_out = 0;
+      } else if (cls == "AppleKeyStore" && selector == 14 && scalar_out >= 1) {
+        // aks_get_system_bag -> system handle 0
+        oscal[0] = 0;
+      } else if (cls == "AppleKeyStore" && selector == 15) {
+        // aks_change_secret (iOS 27 12-scalar layout captured from keybagd):
+        //   [0]=handle [1]=old_type [2]=old_data_ptr [3]=old_ctx_ptr [4]=old_ctx_len
+        //   [5]=new_ctx_ptr [6]=new_ctx_len [7..10]=opts [11]=new_type
+        if (!g_allow_passcode || !g_passcode) { out.ret = kIOReturnUnsupported; return true; }
+        if (scalars.size() < 7) { out.ret = kIOReturnBadArgument; return true; }
+        const uint64_t handle = scalars[0];
+        const uint64_t old_type = scalars[1];
+        const uint64_t old_data_ptr = scalars[2];
+        const uint64_t old_ptr = scalars[3];
+        const uint64_t old_len = scalars[4];
+        const uint64_t new_ptr = scalars[5];
+        const uint64_t new_len = scalars[6];
+        const uint64_t new_type = scalars.size() > 11 ? scalars[11] : old_type;
+        auto read_secret = [&](uint64_t type, uint64_t dptr, uint64_t ptr, uint64_t len,
+                               std::vector<uint8_t>& out_sec, bool& out_has) -> bool {
+          out_sec.clear();
+          out_has = false;
+          if (type == 4 && ptr != 0 && len == 16) {
+            if (!vm::range_in_guest(ptr, 16)) return false;
+            uint8_t cid[16];
+            if (!trap::copy_in(cid, ptr, 16)) return false;
+            uint8_t plain[kAcmMaxData];
+            uint16_t plen = 0;
+            if (acm_get_data(cid, 7, false, plain, &plen, sizeof plain) && plen > 0) {
+              out_sec.assign(plain, plain + plen);
+              out_has = true;
+            }
+            aks::crypto::secure_zero(plain, sizeof plain);
+            return true;
+          }
+          const uint64_t src = ptr ? ptr : dptr;
+          if (src != 0 && len > 0) {
+            if (len > passcode::kMaxPasscodeLen || !vm::range_in_guest(src, static_cast<size_t>(len)))
+              return false;
+            out_sec.resize(static_cast<size_t>(len));
+            if (!trap::copy_in(out_sec.data(), src, out_sec.size())) return false;
+            out_has = true;
+          }
+          return true;
+        };
+        std::vector<uint8_t> old_sec, new_sec;
+        bool old_has = false, new_has = false;
+        if (!read_secret(old_type, old_data_ptr, old_ptr, old_len, old_sec, old_has) ||
+            !read_secret(new_type, 0, new_ptr, new_len, new_sec, new_has)) {
+          if (!old_sec.empty()) aks::crypto::secure_zero(old_sec.data(), old_sec.size());
+          if (!new_sec.empty()) aks::crypto::secure_zero(new_sec.data(), new_sec.size());
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        logf("aks-passcode change h=%llu old_t=%llu old_has=%d old_len=%zu new_t=%llu new_has=%d new_len=%zu",
+             (unsigned long long)handle, (unsigned long long)old_type, old_has ? 1 : 0, old_sec.size(),
+             (unsigned long long)new_type, new_has ? 1 : 0, new_sec.size());
+        const int32_t vr = passcode_verify(old_sec.data(), old_sec.size());
+        if (!old_sec.empty()) aks::crypto::secure_zero(old_sec.data(), old_sec.size());
+        if (vr != passcode::kReturnSuccess) {
+          if (!new_sec.empty()) aks::crypto::secure_zero(new_sec.data(), new_sec.size());
+          out.ret = vr;
+          return true;
+        }
+        bool saved = false;
+        if (new_has && !new_sec.empty()) {
+          uint8_t salt[passcode::kSaltSize]{}, ver[passcode::kVerifierSize]{};
+          const bool made = passcode::make_verifier(new_sec.data(), new_sec.size(), salt, ver,
+                                                    passcode::kDefaultIterations);
+          aks::crypto::secure_zero(new_sec.data(), new_sec.size());
+          if (!made) {
+            aks::crypto::secure_zero(salt, sizeof salt);
+            aks::crypto::secure_zero(ver, sizeof ver);
+            out.ret = passcode::kReturnIoError;
+            return true;
+          }
+          shm::Hold hold(g_passcode->lock);
+          passcode::State next = g_passcode->state;
+          next.has_passcode = 1;
+          next.locked = 0;
+          next.load_failed = 0;
+          next.iterations = passcode::kDefaultIterations;
+          next.failed_attempts = 0;
+          next.lockout_until_ns = 0;
+          memcpy(next.salt, salt, sizeof salt);
+          memcpy(next.verifier, ver, sizeof ver);
+          aks::crypto::secure_zero(salt, sizeof salt);
+          aks::crypto::secure_zero(ver, sizeof ver);
+          saved = passcode::save_to_file(g_passcode->path, next);
+          if (saved) g_passcode->state = next;
+          aks::crypto::secure_zero(&next, sizeof next);
+        } else {
+          if (!new_sec.empty()) aks::crypto::secure_zero(new_sec.data(), new_sec.size());
+          shm::Hold hold(g_passcode->lock);
+          passcode::State next = g_passcode->state;
+          passcode::clear_secret(next);
+          next.load_failed = 0;
+          saved = passcode::save_to_file(g_passcode->path, next);
+          if (saved) g_passcode->state = next;
+        }
+        if (!saved) {
+          logf("aks-passcode change -> save failed (errno %d)", errno);
+          out.ret = passcode::kReturnIoError;
+          return true;
+        }
+        logf("aks-passcode change -> ok (has_passcode=%d)", new_has ? 1 : 0);
+        passcode_notify();
+        if (scalar_out >= 1) oscal[0] = handle;
+        inband_out = 0;
+      } else if (cls == "AppleKeyStore" && selector == 42) {
+        // aks_verify_password(bag, flags, packed_ptr, packed_len)
+        if (!g_allow_passcode) { out.ret = kIOReturnUnsupported; return true; }
+        if (scalars.size() < 4 || scalars[2] == 0 || scalars[3] > 4096 ||
+            !vm::range_in_guest(scalars[2], static_cast<size_t>(scalars[3]))) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        std::vector<uint8_t> packed(static_cast<size_t>(scalars[3]));
+        if (!trap::copy_in(packed.data(), scalars[2], packed.size())) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        const uint8_t* item = nullptr;
+        size_t item_len = 0;
+        passcode::first_packed_item(packed.data(), packed.size(), &item, &item_len);
+        const int32_t r = passcode_verify(item, item_len, true);
+        if (!packed.empty()) aks::crypto::secure_zero(packed.data(), packed.size());
+        logf("aks-passcode sel=42 verify len=%zu -> %#x", item_len, r);
+        if (r) { out.ret = r; return true; }
+        inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 10) {
         // aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class.
         const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
@@ -7259,20 +7626,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         aks::crypto::secure_zero(plain.data(), plain.size());
       } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
-        // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
-        // sls 0, which SpringBoard takes for a device with a passcode, and cancelling Settings >
-        // General > Shut Down then shows the passcode keypad.
-        // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
-        // MobileKeyBag reads the integer "sls" as the device lock state. On a device
-        // without a passcode that state is 3 (disabled), distinct from selector 7's flags.
-        constexpr uint8_t state[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+        // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17.
+        // DER SET keys: "sls" (3 disabled, 0 unlocked, 1 locked), plus "ss", "sb", "sfa"
+        // when a passcode is set.
         if (scalars.size() != 1 || !inband.empty() || scalar_out != 0) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
-        if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = sizeof state;
-        memcpy(obytes.data(), state, sizeof state);
+        std::vector<uint8_t> state;
+        passcode::encode_device_state_der(passcode_snapshot(), passcode_now_ns(), state);
+        if (inband_out < state.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(state.size());
+        memcpy(obytes.data(), state.data(), state.size());
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
@@ -7690,9 +8055,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 }
               }
               const bool is_owner = acm::device_owner_policy(inband.data(), inband.size());
-              const bool is_ratchet = acm::ratchet_policy(inband.data(), inband.size());
-              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d in=%zu",
-                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, inband.size());
+              const bool is_ratchet = g_allow_passcode && acm::ratchet_policy(inband.data(), inband.size());
+              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d allow=%d in=%zu",
+                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, g_allow_passcode ? 1 : 0, inband.size());
               if (!is_owner && !is_ratchet) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -7776,6 +8141,31 @@ void init() {
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
   g_acm_store = shm::make<AcmStore>();
+}
+
+void init_passcode(const char* root, const char* scratch) {
+  g_passcode = shm::make<PasscodeShm>();
+  if (!g_passcode) return;
+  g_passcode->state = {};
+  g_passcode->state.enabled = g_allow_passcode ? 1 : 0;
+  g_passcode->state.iterations = passcode::kDefaultIterations;
+  const std::string p = passcode::state_path_for(root, scratch);
+  snprintf(g_passcode->path, sizeof g_passcode->path, "%s", p.c_str());
+  if (!g_allow_passcode) return;
+  const auto st = passcode::load_from_file(p, g_passcode->state);
+  if (st == aks::key_store::LoadResult::kOk) {
+    g_passcode->state.locked = 1;  // Start locked when a passcode is persisted.
+    const uint64_t wait_s = passcode::pause_seconds(g_passcode->state.failed_attempts);
+    g_passcode->state.lockout_until_ns = wait_s ? (passcode_now_ns() + wait_s * 1000000000ull) : 0;
+    logf("aks-passcode loaded (locked=1 failed=%u wait=%llu s)",
+         g_passcode->state.failed_attempts, (unsigned long long)wait_s);
+  } else if (st == aks::key_store::LoadResult::kNotFound) {
+    logf("aks-passcode none (path=%s)", g_passcode->path);
+  } else {
+    g_passcode->state.load_failed = 1;
+    g_passcode->state.locked = 1;
+    logf("aks-passcode load failed (errno=%d); failing closed", errno);
+  }
 }
 
 }  // namespace idroid::iokit

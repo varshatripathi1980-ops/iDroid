@@ -323,6 +323,9 @@ final class Kernel {
                 cmd.add("--dynamic-island");
                 cmd.add(islandMode);
             }
+            if (!safe && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false)) {
+                cmd.add("--allow-passcode");
+            }
         }
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
