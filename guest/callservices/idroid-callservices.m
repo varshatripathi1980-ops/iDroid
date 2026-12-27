@@ -353,6 +353,8 @@ static NSString* resolve_ch_str(void* handle, const char* sym, NSString* fallbac
   return [obj isKindOfClass:[NSString class]] ? (NSString*)obj : fallback;
 }
 
+static void mask_number(const char* num, char out[kCallNumberBytes]);
+
 static void record_call_history(NSString* uuid, NSString* number, BOOL is_incoming,
                                 BOOL was_connected, NSDate* start_date,
                                 NSDate* connected_date, NSDate* end_date) {
