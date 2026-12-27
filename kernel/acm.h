@@ -43,11 +43,19 @@ constexpr uint32_t kSatisfiedEmpty[] = {1, 6, 2, 1, 0};
 // verdict 0 (not satisfied), 0-byte leaf requirement with state 1 (not met).
 constexpr uint32_t kUnsatisfiedEmpty[] = {0, 6, 1, 1, 0};
 
-// Unsatisfied biometry requirement: verdict 0 (not satisfied), type 3 (biometry:
-// Touch ID / Pearl), state 1 (not met), priority 1, 4 bytes of flags = 0. CoreAuth
-// routes this to MechanismPearl / biometrickitd, which reports no Face ID enrolled /
-// unavailable instead of claiming Face ID is set up.
-constexpr uint32_t kUnsatisfiedBiometry[] = {0, 3, 1, 1, 4, 0};
+// Unsatisfied biometry requirement: verdict 0 (not satisfied), type 3 (BiometryMatched:
+// Touch ID / Pearl), state 1 (not met), priority 1, 221-byte zero payload (ACMLib's
+// Util_AllocRequirement requires exactly 221 bytes for type 3). CoreAuth routes this to
+// MechanismPearl / biometrickitd, which reports no Face ID enrolled / unavailable instead
+// of claiming Face ID is set up.
+constexpr size_t kBiometryPayloadSize = 221;
+constexpr size_t kUnsatisfiedBiometrySize = 20 + kBiometryPayloadSize;
+
+inline void encode_unsatisfied_biometry(uint8_t out[kUnsatisfiedBiometrySize]) {
+  memset(out, 0, kUnsatisfiedBiometrySize);
+  const uint32_t hdr[5] = {0, 3, 1, 1, static_cast<uint32_t>(kBiometryPayloadSize)};
+  memcpy(out, hdr, sizeof hdr);
+}
 
 // Validates an external-form lookup request (commands 0x12 and 0x25): 8-byte header followed
 // by the 16-byte externalized context identifier. Sets `non_zero` when any id byte is non-zero.

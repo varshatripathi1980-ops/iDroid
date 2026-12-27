@@ -8251,12 +8251,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }
-              const uint32_t* reply = bio_unavailable
-                                          ? acm::kUnsatisfiedBiometry
-                                          : (satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode);
-              const size_t reply_sz = bio_unavailable
-                                          ? sizeof acm::kUnsatisfiedBiometry
-                                          : (satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode);
+              if (bio_unavailable) {
+                if (inband_out < acm::kUnsatisfiedBiometrySize) { out.ret = kIOReturnNoSpace; return true; }
+                inband_out = static_cast<uint32_t>(acm::kUnsatisfiedBiometrySize);
+                obytes.assign(inband_out, 0);
+                acm::encode_unsatisfied_biometry(reinterpret_cast<uint8_t*>(obytes.data()));
+                break;
+              }
+              const uint32_t* reply = satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode;
+              const size_t reply_sz = satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode;
               if (inband_out < reply_sz) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = static_cast<uint32_t>(reply_sz);
               obytes.assign(inband_out, 0);

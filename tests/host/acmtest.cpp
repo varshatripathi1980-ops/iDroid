@@ -114,6 +114,15 @@ int main() {
             verify("DeviceOwnerAuthenticationWithBiometricsOrWatch").data(),
             verify("DeviceOwnerAuthenticationWithBiometricsOrWatch").size()),
         "WithBiometricsOrWatch is not biometrics-only");
+  {
+    uint8_t bio[idroid::acm::kUnsatisfiedBiometrySize];
+    idroid::acm::encode_unsatisfied_biometry(bio);
+    uint32_t hdr[5];
+    memcpy(hdr, bio, sizeof hdr);
+    check(sizeof bio == 241 && hdr[0] == 0 && hdr[1] == 3 && hdr[2] == 1 && hdr[3] == 1 &&
+              hdr[4] == 221,
+          "unsatisfied biometry requirement has 221B payload");
+  }
   check(!owner(verify("DeviceRegistration")), "another policy is not");
   check(!owner(policy, 24) && !owner(policy, 49), "a name cut short is refused");
   const auto* reply = idroid::acm::kUnsatisfiedPasscode;
