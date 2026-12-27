@@ -6702,6 +6702,47 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                  acm_caller_name(), getpid(), selector, cn.type, inputs.size(), inband.size(),
                  scalar_out, inband_out, (unsigned long long)ool_out,
                  !inputs.empty() ? (unsigned long long)inputs[0] : 0ull);
+            if ((selector == 15 || selector == 155 || selector == 12 || selector == 13 ||
+                 selector == 8 || selector == 9 || selector == 4 || selector == 5) &&
+                !inputs.empty()) {
+              char desc[384] = {};
+              size_t pos = 0;
+              for (size_t k = 0; k < inputs.size() && pos + 40 < sizeof desc; ++k) {
+                const uint64_t v = inputs[k];
+                if (k) desc[pos++] = ' ';
+                if (v == 0) {
+                  pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=0", k);
+                } else if (v >= 0xffff000000000000ull) {
+                  pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=neg(%lld)", k, (long long)v);
+                } else if (v >= 0x100000000ull) {
+                  const uint64_t next = (k + 1 < inputs.size()) ? inputs[k + 1] : 0;
+                  if (next > 0 && next <= 4096 && vm::range_in_guest(v, static_cast<size_t>(next))) {
+                    std::vector<uint8_t> tmp(static_cast<size_t>(next));
+                    const bool ok = trap::copy_in(tmp.data(), v, tmp.size());
+                    int ascii = ok ? 1 : 0;
+                    int tag = 0;
+                    if (ok && !tmp.empty()) {
+                      tag = (tmp[0] == 0x31) ? 1 : ((tmp[0] == 0x30) ? 2 : 0);
+                      for (uint8_t c : tmp) {
+                        if (c < 0x20 || c > 0x7e) { ascii = 0; break; }
+                      }
+                    }
+                    pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=ptr(ok=%d,l=%llu,a=%d,t=%d)",
+                                    k, ok ? 1 : 0, (unsigned long long)next, ascii, tag);
+                    if (!tmp.empty()) aks::crypto::secure_zero(tmp.data(), tmp.size());
+                  } else {
+                    pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=ptr", k);
+                  }
+                } else if (v >= 0x30 && v <= 0x39) {
+                  pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=d", k);
+                } else if (v <= 0x10000ull) {
+                  pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=%llu", k, (unsigned long long)v);
+                } else {
+                  pos += snprintf(desc + pos, sizeof desc - pos, "[%zu]=big", k);
+                }
+              }
+              logf("aks-probe shape[%s:%d] sel=%u %s", acm_caller_name(), getpid(), selector, desc);
+            }
           } else {
             const uint32_t cmd = inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0;
             logf("acm-probe[%s:%d] sel=%u cmd=%#x in=%zu out=%u/%u",
