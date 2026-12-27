@@ -3383,9 +3383,7 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
   iosurface::unhold(sid);
 }
 
-namespace { void reset_hid_after_fork(); }
-
-void reset_passcode_after_fork();
+namespace { void reset_hid_after_fork(); void reset_passcode_after_fork(); }
 
 void reset_after_fork() {
   g_iters.reset_after_fork();

@@ -27,6 +27,7 @@ static void check(bool ok, const char* what) {
 namespace {
 
 using namespace idroid::aks;
+namespace passcode = idroid::passcode;
 
 static uint8_t g_rng_seed = 0x10;
 bool fixed_rng(uint8_t* dst, size_t len) {
