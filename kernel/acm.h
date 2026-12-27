@@ -165,6 +165,32 @@ inline bool absent_env_variable(const void* request, size_t size) {
   return id == 16 || id == 20;
 }
 
+// GetEnvironmentVariable id 69 (ACMPoolInfo): 26-byte little-endian summary read by coreauthd
+// after context creation to track disposable and total context pool capacity:
+//   [0..1]   max total contexts
+//   [2..3]   max disposable contexts
+//   [4..5]   active total contexts
+//   [6..7]   active disposable contexts
+//   [8..9]   active persistent contexts (0)
+//   [10..25] age bucket counts (0)
+constexpr uint32_t kEnvVarPoolInfo = 69;
+constexpr size_t kPoolInfoSize = 26;
+
+inline void encode_pool_info(uint16_t max_total, uint16_t active, uint8_t out[kPoolInfoSize]) {
+  memset(out, 0, kPoolInfoSize);
+  const uint16_t max_disp = static_cast<uint16_t>((uint32_t{max_total} * 3u) / 4u);
+  const uint16_t clamped = active <= max_total ? active : max_total;
+  const uint16_t disp = active <= max_disp ? active : max_disp;
+  auto put16 = [&](size_t off, uint16_t v) {
+    out[off] = static_cast<uint8_t>(v & 0xffu);
+    out[off + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  put16(0, max_total);
+  put16(2, max_disp);
+  put16(4, clamped);
+  put16(6, disp);
+}
+
 // SEPControl's request: the command header (8 bytes: 'DRCS', 0x33, version), the context
 // (16), a parameter count (u32) and that many parameters (type u32, length u32, data), then
 // the input's length (u32) and the input. Sets `length` to the number of bytes the answer

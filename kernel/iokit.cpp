@@ -4345,6 +4345,16 @@ uint32_t acm_ctx_tracking(const uint8_t id[16], bool* out_hit = nullptr) {
   return static_cast<uint32_t>(seq);
 }
 
+uint16_t acm_live_count() {
+  if (!g_acm_store) return 0;
+  shm::Hold hold(g_acm_store->lock);
+  uint16_t live = 0;
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used) ++live;
+  }
+  return live;
+}
+
 void acm_set_data(const uint8_t id[16], uint32_t type, const uint8_t* data, size_t len,
                   const uint8_t* raw_v2 = nullptr, size_t raw_v2_len = 0) {
   if (!g_acm_store || len > kAcmMaxData || raw_v2_len > kAcmMaxData) return;
@@ -7522,13 +7532,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x19: {
               uint32_t vid = 0;
               if (inband.size() >= 12) memcpy(&vid, inband.data() + 8, 4);
-              const bool absent = acm::absent_env_variable(inband.data(), inband.size()) || vid == 69;
-              logf("acm-probe getenv[%s:%d] var=%u in=%zu out=%u absent=%d",
-                   acm_caller_name(), getpid(), vid, inband.size(), inband_out, absent ? 1 : 0);
+              const bool absent = acm::absent_env_variable(inband.data(), inband.size());
               if (absent) {
+                logf("acm-probe getenv[%s:%d] var=%u in=%zu out=%u absent=1",
+                     acm_caller_name(), getpid(), vid, inband.size(), inband_out);
                 out.ret = kIOReturnNotFound;
                 return true;
               }
+              if (vid == acm::kEnvVarPoolInfo) {
+                if (inband_out < acm::kPoolInfoSize) { out.ret = kIOReturnNoSpace; return true; }
+                const uint16_t live = acm_live_count();
+                inband_out = static_cast<uint32_t>(acm::kPoolInfoSize);
+                obytes.assign(inband_out, 0);
+                acm::encode_pool_info(static_cast<uint16_t>(kAcmMaxContexts), live,
+                                      reinterpret_cast<uint8_t*>(obytes.data()));
+                logf("acm-probe getenv[%s:%d] var=69 -> pool(max=%zu,live=%u)",
+                     acm_caller_name(), getpid(), kAcmMaxContexts, live);
+                break;
+              }
+              logf("acm-probe getenv[%s:%d] var=%u in=%zu out=%u absent=0",
+                   acm_caller_name(), getpid(), vid, inband.size(), inband_out);
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);
