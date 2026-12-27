@@ -6888,7 +6888,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                  scalar_out, inband_out, (unsigned long long)ool_out,
                  !inputs.empty() ? (unsigned long long)inputs[0] : 0ull);
             if ((selector == 15 || selector == 155 || selector == 12 || selector == 13 ||
-                 selector == 8 || selector == 9 || selector == 4 || selector == 5) &&
+                 selector == 8 || selector == 9 || selector == 4 || selector == 5 ||
+                 selector == 42) &&
                 !inputs.empty()) {
               char desc[384] = {};
               size_t pos = 0;
@@ -7654,9 +7655,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const uint8_t* item = nullptr;
         size_t item_len = 0;
         passcode::first_packed_item(packed.data(), packed.size(), &item, &item_len);
-        const int32_t r = passcode_verify(item, item_len, true);
+        std::vector<uint8_t> secret;
+        bool acm_unwrapped = false;
+        if (item && item_len > 0 && item_len <= passcode::kMaxPasscodeLen) {
+          secret.assign(item, item + item_len);
+          if (secret.size() == 16) {
+            uint8_t plain[kAcmMaxData];
+            uint16_t plen = 0;
+            if (acm_get_data(secret.data(), 7, false, plain, &plen, sizeof plain) && plen > 0) {
+              secret.assign(plain, plain + plen);
+              aks::crypto::secure_zero(plain, sizeof plain);
+              acm_unwrapped = true;
+            }
+          }
+        }
+        const int32_t r = passcode_verify(secret.data(), secret.size(), true);
+        const size_t slen = secret.size();
+        if (!secret.empty()) aks::crypto::secure_zero(secret.data(), secret.size());
         if (!packed.empty()) aks::crypto::secure_zero(packed.data(), packed.size());
-        logf("aks-passcode sel=42 verify len=%zu -> %#x", item_len, r);
+        logf("aks-passcode sel=42 verify len=%zu acm=%d -> %#x", slen, acm_unwrapped ? 1 : 0, r);
         if (r) { out.ret = r; return true; }
         inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 10) {
