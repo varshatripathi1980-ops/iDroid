@@ -28,6 +28,10 @@ constexpr uint32_t kRatchetStateSize = 0x200;
 // Photos takes to mean there is nothing to ask for. Nothing is ever answered as satisfied.
 constexpr uint32_t kUnsatisfiedPasscode[] = {0, 1, 1, 1, 4, 0};
 
+// Satisfied counterpart to kUnsatisfiedPasscode: verdict 1 (satisfied), validated passcode
+// requirement (type 1, state 2 = satisfied, priority 1, 4 bytes of data = 0).
+constexpr uint32_t kSatisfiedPasscode[] = {1, 1, 2, 1, 4, 0};
+
 // Satisfied reply for verify-ACL-constraint (0x0b / 0x20) when the evaluated constraint is
 // DER BOOLEAN true (an empty-flag SecAccessControl with no passcode or biometric
 // requirement): verdict 1 (satisfied), followed by a 0-byte leaf requirement

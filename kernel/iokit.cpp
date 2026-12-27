@@ -4264,6 +4264,7 @@ struct AcmSlot {
 struct AcmContext {
   bool used;
   uint64_t seq;
+  uint64_t passcode_verified_ns;
   uint8_t id[16];
   uint8_t seed[32];
   AcmSlot slots[kAcmMaxSlots];
@@ -4426,6 +4427,7 @@ int32_t passcode_lock() {
     }
   }
   if (changed) {
+    acm_clear_all_verified();
     logf("aks-passcode lock -> locked");
     passcode_notify();
   }
@@ -4517,6 +4519,53 @@ uint32_t acm_ctx_tracking(const uint8_t id[16], bool* out_hit = nullptr) {
   uint64_t seq = ++g_acm_store->next_seq;
   if (static_cast<uint32_t>(seq) == 0) seq = ++g_acm_store->next_seq;
   return static_cast<uint32_t>(seq);
+}
+
+uint32_t acm_mark_passcode_verified(const uint8_t id[16], uint64_t now_ns) {
+  if (!g_acm_store) return 0;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      g_acm_store->ctx[i].passcode_verified_ns = now_ns ? now_ns : 1;
+      return static_cast<uint32_t>(g_acm_store->ctx[i].seq);
+    }
+  }
+  return 0;
+}
+
+uint32_t acm_clear_passcode_verified(const uint8_t id[16]) {
+  if (!g_acm_store) return 0;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used && !memcmp(g_acm_store->ctx[i].id, id, 16)) {
+      g_acm_store->ctx[i].passcode_verified_ns = 0;
+      return static_cast<uint32_t>(g_acm_store->ctx[i].seq);
+    }
+  }
+  return 0;
+}
+
+void acm_clear_all_verified() {
+  if (!g_acm_store) return;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    if (g_acm_store->ctx[i].used) g_acm_store->ctx[i].passcode_verified_ns = 0;
+  }
+}
+
+bool acm_is_passcode_verified(const uint8_t id[16], uint64_t now_ns, uint32_t* out_seq = nullptr) {
+  constexpr uint64_t kCredentialTtlNs = 60ull * 1000000000ull;
+  if (!g_acm_store) return false;
+  shm::Hold hold(g_acm_store->lock);
+  for (size_t i = 0; i < kAcmMaxContexts; ++i) {
+    const auto& c = g_acm_store->ctx[i];
+    if (c.used && !memcmp(c.id, id, 16)) {
+      if (out_seq) *out_seq = static_cast<uint32_t>(c.seq);
+      return c.passcode_verified_ns != 0 && now_ns >= c.passcode_verified_ns &&
+             (now_ns - c.passcode_verified_ns) <= kCredentialTtlNs;
+    }
+  }
+  return false;
 }
 
 uint16_t acm_live_count() {
@@ -7465,7 +7514,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         logf("aks-passcode sel=5 h=%llu promoted=%d has_passcode=%d",
              (unsigned long long)h, promoted ? 1 : 0, has_after);
-        if (promoted) passcode_notify();
+        if (promoted) {
+          acm_clear_all_verified();
+          passcode_notify();
+        }
         if (scalar_out >= 1) oscal[0] = 0;
         inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
@@ -7671,9 +7723,45 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         const int32_t r = passcode_verify(secret.data(), secret.size(), true);
         const size_t slen = secret.size();
+        char pdesc[128] = {};
+        size_t ppos = 0;
+        if (packed.size() >= 4) {
+          uint32_t cnt = 0;
+          memcpy(&cnt, packed.data(), 4);
+          ppos += snprintf(pdesc + ppos, sizeof pdesc - ppos, "cnt=%u", cnt);
+          size_t off = 4;
+          const uint64_t now_ns = passcode_now_ns();
+          for (uint32_t i = 0; i < cnt && i < 8 && off + 4 <= packed.size() && ppos + 24 < sizeof pdesc; ++i) {
+            uint32_t ilen = 0;
+            memcpy(&ilen, packed.data() + off, 4);
+            off += 4;
+            if (ilen > packed.size() - off) {
+              ppos += snprintf(pdesc + ppos, sizeof pdesc - ppos, " [%u]=bad(%u)", i, ilen);
+              break;
+            }
+            uint32_t seq = 0;
+            if (ilen == 16) {
+              if (r == passcode::kReturnSuccess && i > 0) {
+                seq = acm_mark_passcode_verified(packed.data() + off, now_ns);
+              } else if (g_acm_store) {
+                shm::Hold hold(g_acm_store->lock);
+                for (size_t k = 0; k < kAcmMaxContexts; ++k) {
+                  if (g_acm_store->ctx[k].used &&
+                      !memcmp(g_acm_store->ctx[k].id, packed.data() + off, 16)) {
+                    seq = static_cast<uint32_t>(g_acm_store->ctx[k].seq);
+                    break;
+                  }
+                }
+              }
+            }
+            ppos += snprintf(pdesc + ppos, sizeof pdesc - ppos, " [%u]=%u(s=%u)", i, ilen, seq);
+            off += ilen;
+          }
+        }
         if (!secret.empty()) aks::crypto::secure_zero(secret.data(), secret.size());
         if (!packed.empty()) aks::crypto::secure_zero(packed.data(), packed.size());
-        logf("aks-passcode sel=42 verify len=%zu acm=%d -> %#x", slen, acm_unwrapped ? 1 : 0, r);
+        logf("aks-passcode sel=42 verify len=%zu acm=%d %s -> %#x",
+             slen, acm_unwrapped ? 1 : 0, pdesc, r);
         if (r) { out.ret = r; return true; }
         inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 10) {
@@ -7912,14 +8000,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               inband_out = 0;
               break;
-            case 0x05: case 0x06: case 0x09: case 0x13:
-              if (static_cast<uint8_t>(inband[4]) == 0x13 && inband.size() >= 24) {
+            case 0x05: case 0x06: case 0x09: case 0x13: {
+              const uint8_t sub = static_cast<uint8_t>(inband[4]);
+              if (sub == 0x13 && inband.size() >= 24) {
                 bool hit = false;
                 const uint32_t seq = acm_ctx_tracking(reinterpret_cast<const uint8_t*>(inband.data() + 8), &hit);
                 logf("acm-probe ctx-getext[%s:%d] seq=%u hit=%d", acm_caller_name(), getpid(), seq, hit ? 1 : 0);
+              } else if ((sub == 0x06 || sub == 0x09) && inband.size() >= 24) {
+                const uint32_t seq = acm_clear_passcode_verified(reinterpret_cast<const uint8_t*>(inband.data() + 8));
+                logf("acm-probe ctx-clear[%s:%d] cmd=%#x seq=%u", acm_caller_name(), getpid(), sub, seq);
               }
               inband_out = 0;
               break;
+            }
             case 0x1a: case 0x28: case 0x2c: {
               const uint8_t cmd = static_cast<uint8_t>(inband[4]);
               if (cmd == 0x28 && inband.size() >= 32) {
@@ -8134,16 +8227,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               const bool is_owner = acm::device_owner_policy(inband.data(), inband.size());
               const bool is_ratchet = g_allow_passcode && acm::ratchet_policy(inband.data(), inband.size());
-              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d allow=%d in=%zu",
-                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, g_allow_passcode ? 1 : 0, inband.size());
+              uint32_t ctx_seq = 0;
+              bool satisfied = false;
+              if (g_allow_passcode && (is_owner || is_ratchet) && inband.size() >= 24) {
+                const passcode::State snap = passcode_snapshot();
+                if (snap.enabled && snap.has_passcode && !snap.load_failed && !snap.locked &&
+                    acm_is_passcode_verified(reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                                             passcode_now_ns(), &ctx_seq)) {
+                  satisfied = true;
+                }
+              }
+              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d allow=%d seq=%u sat=%d in=%zu",
+                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, g_allow_passcode ? 1 : 0,
+                   ctx_seq, satisfied ? 1 : 0, inband.size());
               if (!is_owner && !is_ratchet) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }
-              if (inband_out < sizeof acm::kUnsatisfiedPasscode) { out.ret = kIOReturnNoSpace; return true; }
-              inband_out = sizeof acm::kUnsatisfiedPasscode;
+              const uint32_t* reply = satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode;
+              const size_t reply_sz = satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode;
+              if (inband_out < reply_sz) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = static_cast<uint32_t>(reply_sz);
               obytes.assign(inband_out, 0);
-              memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
+              memcpy(obytes.data(), reply, inband_out);
               break;
             }
             case 0x0b: case 0x20: {
