@@ -8252,10 +8252,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 return true;
               }
               const uint32_t* reply = bio_unavailable
-                                          ? acm::kUnsatisfiedEmpty
+                                          ? acm::kUnsatisfiedBiometry
                                           : (satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode);
               const size_t reply_sz = bio_unavailable
-                                          ? sizeof acm::kUnsatisfiedEmpty
+                                          ? sizeof acm::kUnsatisfiedBiometry
                                           : (satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode);
               if (inband_out < reply_sz) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = static_cast<uint32_t>(reply_sz);
