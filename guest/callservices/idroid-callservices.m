@@ -66,6 +66,8 @@ _Static_assert(sizeof(struct CallStateReply) == 104, "CallStateReply must match 
 static const char kLogPath[] = "/private/var/logs/idroid-callservices.log";
 static const char kTelephonyUtilitiesPath[] =
     "/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities";
+static const char kCallHistoryPath[] =
+    "/System/Library/PrivateFrameworks/CallHistory.framework/CallHistory";
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE* g_log;
@@ -78,12 +80,18 @@ static NSString* g_active_call_uuid;
 static uint64_t g_active_call_session;
 static BOOL g_active_is_incoming;
 static BOOL g_active_ringing;
+static BOOL g_active_was_connected;
+static NSDate* g_active_start_date;
+static NSDate* g_active_connected_date;
 static id g_active_handle;
 static id g_active_provider;
 static int g_active_tu_status;
 static char g_active_number[kCallNumberBytes];
 static NSMutableArray* g_client_connections;
 static NSMutableArray* g_server_connections;
+static dispatch_queue_t g_history_queue;
+static void* g_call_history_dl;
+static id g_ch_manager;
 
 static NSMutableArray* g_retained;
 static id g_anon_endpoint;
@@ -310,6 +318,123 @@ static void call_void_long(id target, const char* sel_name, long arg) {
   if (![target respondsToSelector:sel]) return;
   void (*fn)(id, SEL, long) = (void (*)(id, SEL, long))objc_msgSend;
   fn(target, sel, arg);
+}
+
+static void call_void_uint32(id target, const char* sel_name, uint32_t arg) {
+  if (!target) return;
+  SEL sel = sel_registerName(sel_name);
+  if (![target respondsToSelector:sel]) return;
+  void (*fn)(id, SEL, uint32_t) = (void (*)(id, SEL, uint32_t))objc_msgSend;
+  fn(target, sel, arg);
+}
+
+static void call_void_double(id target, const char* sel_name, double arg) {
+  if (!target) return;
+  SEL sel = sel_registerName(sel_name);
+  if (![target respondsToSelector:sel]) return;
+  void (*fn)(id, SEL, double) = (void (*)(id, SEL, double))objc_msgSend;
+  fn(target, sel, arg);
+}
+
+static uint32_t resolve_ch_u32(void* handle, const char* sym, uint32_t fallback) {
+  if (!handle) return fallback;
+  void* p = dlsym(handle, sym);
+  if (!p) return fallback;
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static NSString* resolve_ch_str(void* handle, const char* sym, NSString* fallback) {
+  if (!handle) return fallback;
+  void** p = (void**)dlsym(handle, sym);
+  if (!p || !*p) return fallback;
+  id obj = (__bridge id)(*p);
+  return [obj isKindOfClass:[NSString class]] ? (NSString*)obj : fallback;
+}
+
+static void record_call_history(NSString* uuid, NSString* number, BOOL is_incoming,
+                                BOOL was_connected, NSDate* start_date,
+                                NSDate* connected_date, NSDate* end_date) {
+  if (!uuid || uuid.length == 0 || !number || number.length == 0) return;
+  if (!g_history_queue) return;
+  NSDate* safe_start = start_date ?: (end_date ?: [NSDate date]);
+  NSDate* safe_end = end_date ?: [NSDate date];
+  double duration = 0.0;
+  if (was_connected && connected_date) {
+    duration = [safe_end timeIntervalSinceDate:connected_date];
+    if (duration < 0.0) duration = 0.0;
+  }
+  dispatch_async(g_history_queue, ^{
+    @try {
+      if (!g_call_history_dl) {
+        g_call_history_dl = dlopen(kCallHistoryPath, RTLD_NOW);
+        audit_log("callhistory dlopen: %s%s", g_call_history_dl ? "ok" : "failed: ",
+                  g_call_history_dl ? "" : (dlerror() ?: "unknown"));
+      }
+      Class mgr_cls = NSClassFromString(@"CHManager");
+      Class rec_cls = NSClassFromString(@"CHRecentCall");
+      Class hdl_cls = NSClassFromString(@"CHHandle");
+      if (!mgr_cls || !rec_cls) {
+        audit_log("callhistory missing classes CHManager=%d CHRecentCall=%d CHHandle=%d",
+                  mgr_cls != Nil, rec_cls != Nil, hdl_cls != Nil);
+        return;
+      }
+      if (!g_ch_manager) {
+        g_ch_manager = [mgr_cls new];
+        audit_log("callhistory CHManager init: %s", g_ch_manager ? "ok" : "nil");
+        if (!g_ch_manager) return;
+      }
+      uint32_t st_in = resolve_ch_u32(g_call_history_dl, "kCHCallStatusConnectedIncoming", 1);
+      uint32_t st_out = resolve_ch_u32(g_call_history_dl, "kCHCallStatusConnectedOutgoing", 2);
+      uint32_t st_missed = resolve_ch_u32(g_call_history_dl, "kCHCallStatusMissed", 8);
+      uint32_t st_cancelled = resolve_ch_u32(g_call_history_dl, "kCHCallStatusCancelled", 16);
+      uint32_t type_normal = resolve_ch_u32(g_call_history_dl, "kCHCallTypeNormal", 1);
+      NSString* provider = resolve_ch_str(g_call_history_dl, "kCHServiceProviderTelephony",
+                                          @"com.apple.Telephony");
+      uint32_t call_status = is_incoming
+                                 ? (was_connected ? st_in : st_missed)
+                                 : (was_connected ? st_out : st_cancelled);
+
+      id rec = [rec_cls new];
+      if (!rec) {
+        audit_log("callhistory CHRecentCall new returned nil");
+        return;
+      }
+      call_void_1(rec, "setUniqueId:", uuid);
+      call_void_1(rec, "setCallerId:", number);
+      call_void_1(rec, "setDate:", safe_start);
+      call_void_double(rec, "setDuration:", duration);
+      call_void_uint32(rec, "setCallType:", type_normal);
+      call_void_uint32(rec, "setCallStatus:", call_status);
+      call_void_long(rec, "setMediaType:", 1);   // Audio
+      call_void_long(rec, "setTtyType:", 0);     // None
+      call_void_long(rec, "setHandleType:", 2);  // Phone number
+      call_void_1(rec, "setServiceProvider:", provider);
+      call_void_bool(rec, "setRead:", (!is_incoming || was_connected));
+      call_void_bool(rec, "setOriginated:", !is_incoming);
+      call_void_bool(rec, "setAnswered:", was_connected);
+      if (hdl_cls) {
+        id ch_handle = alloc_init_with_int_obj(hdl_cls, "initWithType:value:", 2, number);
+        if (ch_handle) {
+          call_void_1(rec, "setRemoteParticipantHandles:", [NSSet setWithObject:ch_handle]);
+        }
+      }
+      if ([g_ch_manager respondsToSelector:sel_registerName("addToCallHistory:")]) {
+        call_void_1(g_ch_manager, "addToCallHistory:", rec);
+        char masked[kCallNumberBytes];
+        mask_number(number.UTF8String, masked);
+        audit_log("callhistory recorded uuid=%s num=%s incoming=%d connected=%d dur=%.1f type=%u status=%u",
+                  uuid.UTF8String, masked, is_incoming ? 1 : 0, was_connected ? 1 : 0,
+                  duration, type_normal, call_status);
+      } else {
+        audit_log("callhistory CHManager missing addToCallHistory:");
+      }
+    } @catch (NSException* ex) {
+      audit_log("callhistory threw %s: %s",
+                ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+    }
+  });
 }
 
 static void dump_protocol_methods(const char* name) {
@@ -847,6 +972,9 @@ static void notify_clients_state(uint16_t call_state, uint64_t frame_session, NS
   id provider = nil;
   BOOL is_incoming = NO;
   BOOL had_active = NO;
+  BOOL rec_was_connected = NO;
+  NSDate* rec_start_date = nil;
+  NSDate* rec_connected_date = nil;
   pthread_mutex_lock(&g_state_lock);
   if (call_state == kStateRinging) {
     if (g_active_call_uuid != nil) {
@@ -860,6 +988,9 @@ static void notify_clients_state(uint16_t call_state, uint64_t frame_session, NS
       g_active_call_session = frame_session;
       g_active_is_incoming = YES;
       g_active_ringing = YES;
+      g_active_was_connected = NO;
+      g_active_start_date = [NSDate date];
+      g_active_connected_date = nil;
       g_active_provider = g_telephony_provider;
       g_active_tu_status = tu_status;
       char num_buf[kCallNumberBytes];
@@ -884,14 +1015,26 @@ static void notify_clients_state(uint16_t call_state, uint64_t frame_session, NS
   had_active = (uuid != nil);
   if (had_active) {
     g_active_tu_status = tu_status;
-    if (call_state == kStateActive) g_active_ringing = NO;
+    if (call_state == kStateActive) {
+      g_active_ringing = NO;
+      if (!g_active_was_connected) {
+        g_active_was_connected = YES;
+        g_active_connected_date = [NSDate date];
+      }
+    }
     if (g_active_number[0]) caller_name = [NSString stringWithUTF8String:g_active_number];
+    rec_was_connected = g_active_was_connected;
+    rec_start_date = g_active_start_date;
+    rec_connected_date = g_active_connected_date;
   }
   if (terminal) {
     g_active_call_uuid = nil;
     g_active_call_session = 0;
     g_active_is_incoming = NO;
     g_active_ringing = NO;
+    g_active_was_connected = NO;
+    g_active_start_date = nil;
+    g_active_connected_date = nil;
     g_active_handle = nil;
     g_active_provider = nil;
     g_active_tu_status = 0;
@@ -905,6 +1048,10 @@ static void notify_clients_state(uint16_t call_state, uint64_t frame_session, NS
             state_name(call_state), (unsigned)call_state, tu_status, is_incoming ? 1 : 0,
             uuid ? uuid.UTF8String : "<none>",
             (unsigned long)server_conns.count, (unsigned long)anon_conns.count);
+  if (terminal && had_active && caller_name.length > 0) {
+    record_call_history(uuid, caller_name, is_incoming, rec_was_connected,
+                        rec_start_date, rec_connected_date, [NSDate date]);
+  }
   if (!had_active || tu_status == 0) return;
   if ((!server_conns || server_conns.count == 0) && (!anon_conns || anon_conns.count == 0)) return;
 
@@ -1264,6 +1411,9 @@ static NSDictionary* build_local_routes(void) {
     g_active_call_session = g_session;
     g_active_is_incoming = NO;
     g_active_ringing = NO;
+    g_active_was_connected = NO;
+    g_active_start_date = [NSDate date];
+    g_active_connected_date = nil;
     g_active_handle = picked_handle;
     g_active_provider = req_provider;
     g_active_tu_status = 3;
@@ -1657,6 +1807,7 @@ int main(void) {
               g_xpc_interface_cls ? "present" : "missing");
 
     introspect_telephony_utilities();
+    g_history_queue = dispatch_queue_create("dev.idroid.callservices.history", DISPATCH_QUEUE_SERIAL);
     g_routes_by_id = build_local_routes();
     retain_obj(g_routes_by_id);
 
