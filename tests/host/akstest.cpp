@@ -1204,7 +1204,30 @@ int main() {
     loaded.failed_attempts = 5;
     loaded.lockout_until_ns = 61000000000ull;
     passcode::encode_device_state_der(loaded, 1000000000ull, der);
-    check(der.size() > 12 && der[0] == 0x31, "locked passcode DER is non-empty SET");
+    // Canonical DER SET order: len=9 ("sb"=60, "ss"=5) before len=10 ("sfa"=5, "sls"=1).
+    const uint8_t want_locked_60[] = {
+        0x31, 38,
+        0x30, 7, 0x0c, 2, 's', 'b', 0x02, 1, 60,
+        0x30, 7, 0x0c, 2, 's', 's', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'f', 'a', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 1,
+    };
+    check(der.size() == sizeof want_locked_60 &&
+              memcmp(der.data(), want_locked_60, sizeof want_locked_60) == 0,
+          "locked passcode DER canonical order (1B values)");
+    loaded.lockout_until_ns = 301000000000ull;
+    passcode::encode_device_state_der(loaded, 1000000000ull, der);
+    // With sb=300 (2B integer), "ss" (len=9) moves ahead of "sb" (len=10).
+    const uint8_t want_locked_300[] = {
+        0x31, 39,
+        0x30, 7, 0x0c, 2, 's', 's', 0x02, 1, 5,
+        0x30, 8, 0x0c, 2, 's', 'b', 0x02, 2, 0x01, 0x2c,
+        0x30, 8, 0x0c, 3, 's', 'f', 'a', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 1,
+    };
+    check(der.size() == sizeof want_locked_300 &&
+              memcmp(der.data(), want_locked_300, sizeof want_locked_300) == 0,
+          "locked passcode DER canonical order (sb=300 2B integer)");
     check(passcode::get_lock_state_bits(loaded) == (1u | 4u), "locked state bits are 1|4");
     loaded.locked = 0;
     check(passcode::get_lock_state_bits(loaded) == 4u, "unlocked state bits are 4");

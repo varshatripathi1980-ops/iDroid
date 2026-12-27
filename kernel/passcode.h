@@ -33,6 +33,7 @@ constexpr uint32_t kMagic = 0x43504449u;  // 'IDPC'
 constexpr uint32_t kVersion = 1u;
 constexpr uint32_t kDefaultIterations = 60000u;
 constexpr uint32_t kMaxIterations = 1000000u;
+constexpr uint64_t kComingBagHandle = 75u;
 constexpr size_t kSaltSize = 16;
 constexpr size_t kVerifierSize = 32;
 constexpr size_t kStateFileSize = 80;
@@ -300,7 +301,7 @@ inline uint64_t get_lock_state_bits(const State& st) {
 }
 
 // Minimal canonical DER helper for aks_get_device_state / extended_device_state (sel 17 / 35).
-inline void der_put_kv(std::vector<uint8_t>& out, const char* key, uint64_t val) {
+inline std::vector<uint8_t> der_kv(const char* key, uint64_t val) {
   const size_t klen = strlen(key);
   uint8_t be[8];
   aks::crypto::store_be64(be, val);
@@ -313,6 +314,8 @@ inline void der_put_kv(std::vector<uint8_t>& out, const char* key, uint64_t val)
   }
   const size_t vlen = 8 - from;
   const size_t body = 2 + klen + 2 + vlen;
+  std::vector<uint8_t> out;
+  out.reserve(2 + body);
   out.push_back(0x30);
   out.push_back(static_cast<uint8_t>(body));
   out.push_back(0x0c);
@@ -321,6 +324,7 @@ inline void der_put_kv(std::vector<uint8_t>& out, const char* key, uint64_t val)
   out.push_back(0x02);
   out.push_back(static_cast<uint8_t>(vlen));
   out.insert(out.end(), be + from, be + 8);
+  return out;
 }
 
 inline void encode_device_state_der(const State& st, uint64_t now_ns, std::vector<uint8_t>& out) {
@@ -335,16 +339,20 @@ inline void encode_device_state_der(const State& st, uint64_t now_ns, std::vecto
                                  ? (st.lockout_until_ns - now_ns + 999999999ull) / 1000000000ull
                                  : 0u;
   const uint64_t failed_cap = std::min<uint32_t>(st.failed_attempts, kMaxFailedReported);
-  std::vector<uint8_t> body;
-  // Sorted in canonical DER SET order: "sb", "sfa", "sls", "ss".
-  der_put_kv(body, "sb", wait_secs);
-  der_put_kv(body, "sfa", failed_cap);
-  der_put_kv(body, "sls", locked);
-  der_put_kv(body, "ss", locked | 4u);
-  out.reserve(2 + body.size());
+  // Canonical DER SET OF sorts the encoded TLV elements byte-wise (so shorter lengths precede longer ones).
+  std::vector<std::vector<uint8_t>> items = {
+      der_kv("sb", wait_secs),
+      der_kv("sfa", failed_cap),
+      der_kv("sls", locked),
+      der_kv("ss", locked | 4u),
+  };
+  std::sort(items.begin(), items.end());
+  size_t total = 0;
+  for (const auto& it : items) total += it.size();
+  out.reserve(2 + total);
   out.push_back(0x31);
-  out.push_back(static_cast<uint8_t>(body.size()));
-  out.insert(out.end(), body.begin(), body.end());
+  out.push_back(static_cast<uint8_t>(total));
+  for (const auto& it : items) out.insert(out.end(), it.begin(), it.end());
 }
 
 // Extracts the first element from MobileKeyBag's packed data blob:

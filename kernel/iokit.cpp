@@ -4283,7 +4283,9 @@ struct PasscodeShm {
   shm::Lock lock;
   std::atomic<uint32_t> generation;
   char path[PATH_MAX];
+  bool has_coming;
   passcode::State state;
+  passcode::State coming;
 };
 PasscodeShm* g_passcode;
 
@@ -7410,7 +7412,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes[kResult] = command == kGetKeyFromIndex ? kKeyIndexRangeError : kKeyNotFound;
         }
       } else if (cls == "AppleKeyStore" && selector == 3 && g_allow_passcode) {
-        // aks_save_bag: software state is already persisted at <root_parent>/passcode.state.
+        // aks_save_bag: software state is persisted at <root_parent>/passcode.state.
+        const uint64_t h = !scalars.empty() ? scalars[0] : 0;
+        logf("aks-passcode sel=3 save_bag h=%llu", (unsigned long long)h);
         static constexpr char kMarker[] = "idroid";
         if (inband_out >= sizeof kMarker - 1) {
           inband_out = sizeof kMarker - 1;
@@ -7420,6 +7424,48 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (cls == "AppleKeyStore" && selector == 4) {
         // aks_keybag_release(handle)
+        const uint64_t h = !scalars.empty() ? scalars[0] : 0;
+        if (g_passcode && h == passcode::kComingBagHandle) {
+          shm::Hold hold(g_passcode->lock);
+          aks::crypto::secure_zero(&g_passcode->coming, sizeof g_passcode->coming);
+          g_passcode->has_coming = false;
+        }
+        logf("aks-passcode sel=4 release h=%llu", (unsigned long long)h);
+        inband_out = 0;
+      } else if (cls == "AppleKeyStore" && selector == 5) {
+        // aks_set_system_with_passcode(handle): promote the staged bag from sel=15.
+        if (!g_allow_passcode || !g_passcode) { out.ret = kIOReturnUnsupported; return true; }
+        const uint64_t h = !scalars.empty() ? scalars[0] : 0;
+        bool promoted = false;
+        bool saved = true;
+        int has_after = 0;
+        {
+          shm::Hold hold(g_passcode->lock);
+          if (h == passcode::kComingBagHandle && g_passcode->has_coming) {
+            passcode::State next = g_passcode->coming;
+            next.enabled = g_passcode->state.enabled;
+            saved = passcode::save_to_file(g_passcode->path, next);
+            if (saved) {
+              g_passcode->state = next;
+              aks::crypto::secure_zero(&g_passcode->coming, sizeof g_passcode->coming);
+              g_passcode->has_coming = false;
+              promoted = true;
+            }
+            has_after = next.has_passcode ? 1 : 0;
+            aks::crypto::secure_zero(&next, sizeof next);
+          } else {
+            has_after = g_passcode->state.has_passcode ? 1 : 0;
+          }
+        }
+        if (!saved) {
+          logf("aks-passcode sel=5 h=%llu -> save failed (errno %d)", (unsigned long long)h, errno);
+          out.ret = passcode::kReturnIoError;
+          return true;
+        }
+        logf("aks-passcode sel=5 h=%llu promoted=%d has_passcode=%d",
+             (unsigned long long)h, promoted ? 1 : 0, has_after);
+        if (promoted) passcode_notify();
+        if (scalar_out >= 1) oscal[0] = 0;
         inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 7 && scalar_out >= 1) {
         // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
@@ -7530,7 +7576,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = vr;
           return true;
         }
-        bool saved = false;
+        passcode::State next{};
         if (new_has && !new_sec.empty()) {
           uint8_t salt[passcode::kSaltSize]{}, ver[passcode::kVerifierSize]{};
           const bool made = passcode::make_verifier(new_sec.data(), new_sec.size(), salt, ver,
@@ -7543,7 +7589,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             return true;
           }
           shm::Hold hold(g_passcode->lock);
-          passcode::State next = g_passcode->state;
+          next = g_passcode->state;
           next.has_passcode = 1;
           next.locked = 0;
           next.load_failed = 0;
@@ -7554,26 +7600,43 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(next.verifier, ver, sizeof ver);
           aks::crypto::secure_zero(salt, sizeof salt);
           aks::crypto::secure_zero(ver, sizeof ver);
-          saved = passcode::save_to_file(g_passcode->path, next);
-          if (saved) g_passcode->state = next;
-          aks::crypto::secure_zero(&next, sizeof next);
+          if (scalar_out >= 1) {
+            g_passcode->coming = next;
+            g_passcode->has_coming = true;
+            aks::crypto::secure_zero(&next, sizeof next);
+          }
         } else {
           if (!new_sec.empty()) aks::crypto::secure_zero(new_sec.data(), new_sec.size());
           shm::Hold hold(g_passcode->lock);
-          passcode::State next = g_passcode->state;
+          next = g_passcode->state;
           passcode::clear_secret(next);
           next.load_failed = 0;
-          saved = passcode::save_to_file(g_passcode->path, next);
-          if (saved) g_passcode->state = next;
+          if (scalar_out >= 1) {
+            g_passcode->coming = next;
+            g_passcode->has_coming = true;
+            aks::crypto::secure_zero(&next, sizeof next);
+          }
         }
-        if (!saved) {
-          logf("aks-passcode change -> save failed (errno %d)", errno);
-          out.ret = passcode::kReturnIoError;
-          return true;
+        if (scalar_out >= 1) {
+          oscal[0] = passcode::kComingBagHandle;
+          logf("aks-passcode change -> staged handle=%llu (has_passcode=%d)",
+               (unsigned long long)passcode::kComingBagHandle, new_has ? 1 : 0);
+        } else {
+          bool saved = false;
+          {
+            shm::Hold hold(g_passcode->lock);
+            saved = passcode::save_to_file(g_passcode->path, next);
+            if (saved) g_passcode->state = next;
+            aks::crypto::secure_zero(&next, sizeof next);
+          }
+          if (!saved) {
+            logf("aks-passcode change -> save failed (errno %d)", errno);
+            out.ret = passcode::kReturnIoError;
+            return true;
+          }
+          logf("aks-passcode change -> ok (has_passcode=%d)", new_has ? 1 : 0);
+          passcode_notify();
         }
-        logf("aks-passcode change -> ok (has_passcode=%d)", new_has ? 1 : 0);
-        passcode_notify();
-        if (scalar_out >= 1) oscal[0] = handle;
         inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 42) {
         // aks_verify_password(bag, flags, packed_ptr, packed_len)
