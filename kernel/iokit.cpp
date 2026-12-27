@@ -8228,26 +8228,35 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 }
               }
               const bool is_owner = acm::device_owner_policy(inband.data(), inband.size());
+              const bool is_bio_only = g_allow_passcode && acm::biometrics_only_policy(inband.data(), inband.size());
               const bool is_ratchet = g_allow_passcode && acm::ratchet_policy(inband.data(), inband.size());
               uint32_t ctx_seq = 0;
               bool satisfied = false;
-              if (g_allow_passcode && (is_owner || is_ratchet) && inband.size() >= 24) {
+              bool bio_unavailable = false;
+              if (g_allow_passcode && (is_owner || is_ratchet)) {
                 const passcode::State snap = passcode_snapshot();
-                if (snap.enabled && snap.has_passcode && !snap.load_failed && !snap.locked &&
-                    acm_is_passcode_verified(reinterpret_cast<const uint8_t*>(inband.data() + 8),
-                                             passcode_now_ns(), &ctx_seq)) {
+                if (is_bio_only && snap.enabled && snap.has_passcode) {
+                  bio_unavailable = true;
+                } else if (inband.size() >= 24 && snap.enabled && snap.has_passcode &&
+                           !snap.load_failed && !snap.locked &&
+                           acm_is_passcode_verified(reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                                                    passcode_now_ns(), &ctx_seq)) {
                   satisfied = true;
                 }
               }
-              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d allow=%d seq=%u sat=%d in=%zu",
-                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, g_allow_passcode ? 1 : 0,
-                   ctx_seq, satisfied ? 1 : 0, inband.size());
+              logf("acm-probe verify-policy='%s' owner=%d ratchet=%d bio=%d allow=%d seq=%u sat=%d in=%zu",
+                   pol, is_owner ? 1 : 0, is_ratchet ? 1 : 0, bio_unavailable ? 1 : 0,
+                   g_allow_passcode ? 1 : 0, ctx_seq, satisfied ? 1 : 0, inband.size());
               if (!is_owner && !is_ratchet) {
                 out.ret = kIOReturnUnsupported;
                 return true;
               }
-              const uint32_t* reply = satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode;
-              const size_t reply_sz = satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode;
+              const uint32_t* reply = bio_unavailable
+                                          ? acm::kUnsatisfiedEmpty
+                                          : (satisfied ? acm::kSatisfiedPasscode : acm::kUnsatisfiedPasscode);
+              const size_t reply_sz = bio_unavailable
+                                          ? sizeof acm::kUnsatisfiedEmpty
+                                          : (satisfied ? sizeof acm::kSatisfiedPasscode : sizeof acm::kUnsatisfiedPasscode);
               if (inband_out < reply_sz) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = static_cast<uint32_t>(reply_sz);
               obytes.assign(inband_out, 0);

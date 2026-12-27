@@ -145,6 +145,18 @@ inline bool device_owner_policy(const void* request, size_t size) {
   return memchr(name, 0, size - kName) && !strncmp(name, kPrefix, sizeof kPrefix - 1);
 }
 
+// Exact biometrics-only device-owner policy (no passcode fallback). iDroid has no Face ID /
+// Touch ID sensor or enrollment; returning kUnsatisfiedPasscode while a passcode is set makes
+// coreauthd report biometrics as available/enrolled, blocking Turn Passcode Off with
+// "Face ID Is Set Up".
+inline bool biometrics_only_policy(const void* request, size_t size) {
+  constexpr size_t kName = 8 + 16;
+  constexpr char kNameStr[] = "DeviceOwnerAuthenticationWithBiometrics";
+  if (size <= kName + sizeof kNameStr - 1) return false;
+  const auto* name = static_cast<const char*>(request) + kName;
+  return memchr(name, 0, size - kName) && !strcmp(name, kNameStr);
+}
+
 // Stolen Device Protection ratchet check sent by iOS Settings -> Face ID & Passcode.
 // On a device with no passcode set, returning kUnsatisfiedPasscode lets coreauthd report
 // LAErrorPasscodeNotSet rather than failing with kIOReturnUnsupported.

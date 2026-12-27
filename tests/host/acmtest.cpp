@@ -104,6 +104,16 @@ int main() {
   check(policy.size() == 59, "the device owner's request is the 59 bytes seen");
   check(owner(policy), "DeviceOwnerAuthentication is answered");
   check(owner(verify("DeviceOwnerAuthenticationWithBiometrics")), "and with biometrics");
+  check(idroid::acm::biometrics_only_policy(
+            verify("DeviceOwnerAuthenticationWithBiometrics").data(),
+            verify("DeviceOwnerAuthenticationWithBiometrics").size()),
+        "biometrics-only exact match");
+  check(!idroid::acm::biometrics_only_policy(policy.data(), policy.size()),
+        "plain DeviceOwnerAuthentication is not biometrics-only");
+  check(!idroid::acm::biometrics_only_policy(
+            verify("DeviceOwnerAuthenticationWithBiometricsOrWatch").data(),
+            verify("DeviceOwnerAuthenticationWithBiometricsOrWatch").size()),
+        "WithBiometricsOrWatch is not biometrics-only");
   check(!owner(verify("DeviceRegistration")), "another policy is not");
   check(!owner(policy, 24) && !owner(policy, 49), "a name cut short is refused");
   const auto* reply = idroid::acm::kUnsatisfiedPasscode;
