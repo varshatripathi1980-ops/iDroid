@@ -4415,6 +4415,8 @@ int32_t passcode_verify(const uint8_t* code, size_t len, bool count_empty_as_wro
   return ok ? passcode::kReturnSuccess : passcode::kReturnWrongPasscode;
 }
 
+void acm_clear_all_verified();
+
 int32_t passcode_lock() {
   if (!g_passcode) return passcode::kReturnUnsupported;
   bool changed = false;
