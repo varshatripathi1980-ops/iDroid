@@ -42,6 +42,12 @@
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Optional native Phone call bridge (CallLink): only requested when the user turns it on
+         in Settings. -->
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <queries>
@@ -217,5 +223,51 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+        <!-- Optional default Phone app (ROLE_DIALER) components so outgoing iOS Phone calls
+             stay in iOS instead of launching Android's dialer UI. -->
+        <activity
+            android:name=".DialerActivity"
+            android:exported="true"
+            android:label="iDroid Phone"
+            android:theme="@style/Theme.Idroid"
+            android:taskAffinity="dev.idroid.panel.dialer"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tel" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".InCallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showOnLockScreen="true"
+            android:theme="@style/Theme.Idroid" />
+        <service
+            android:name=".IdroidInCallService"
+            android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <meta-data
+                android:name="android.telecom.IN_CALL_SERVICE_UI"
+                android:value="true" />
+            <intent-filter>
+                <action android:name="android.telecom.InCallService" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name=".IdroidInCallService$ActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

@@ -860,6 +860,7 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
+const callservicesJobKey = "/System/Library/LaunchDaemons/dev.idroid.callservices.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func daemonJob(takeDnssd bool) map[string]any {
@@ -910,7 +911,25 @@ func cellularJob() map[string]any {
 	}
 }
 
-// Bump whenever daemonJob, installerJob, locationJob, cellularJob, or the DNS job definition changes.
+func callservicesJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.callservices",
+		"ProgramArguments": []any{"/usr/libexec/idroid-callservices"},
+		"UserName":         "root",
+		"MachServices": map[string]any{
+			"com.apple.telephonyutilities.callservicesdaemon.callcapabilities":    true,
+			"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager": true,
+			"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller": true,
+		},
+		"RunAtLoad":         true,
+		"KeepAlive":         map[string]any{"SuccessfulExit": false},
+		"ProcessType":       "Background",
+		"StandardOutPath":   "/private/var/logs/idroid-callservices.stdout.log",
+		"StandardErrorPath": "/private/var/logs/idroid-callservices.stderr.log",
+	}
+}
+
+// Bump whenever daemonJob, installerJob, locationJob, cellularJob, callservicesJob, or the DNS job definition changes.
 const ownJobsStampVersion = "own-v4"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
@@ -919,12 +938,13 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
 	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	_, callErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-callservices"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s daemon=%t inst=%t dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, daemonErr == nil, instErr == nil, dnsErr == nil, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s daemon=%t inst=%t dns=%t loc=%t cell=%t call=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, daemonErr == nil, instErr == nil, dnsErr == nil, locErr == nil, cellErr == nil, callErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -1065,6 +1085,17 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[cellularJobKey] = job
 	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
 		delete(lds, cellularJobKey)
+		changed = true
+	}
+	// Register iDroid's callservicesd adapter when bundled; call control stays inactive until
+	// the user enables Phone call bridge in Settings (--call-socket).
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-callservices"))
+	if err == nil {
+		job := callservicesJob()
+		changed = changed || !reflect.DeepEqual(lds[callservicesJobKey], job)
+		lds[callservicesJobKey] = job
+	} else if os.IsNotExist(err) && lds[callservicesJobKey] != nil {
+		delete(lds, callservicesJobKey)
 		changed = true
 	}
 	return changed

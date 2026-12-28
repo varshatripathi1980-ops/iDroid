@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../../kernel/aks.h"
+#include "../../kernel/passcode.h"
 
 static int failures;
 
@@ -26,6 +27,7 @@ static void check(bool ok, const char* what) {
 namespace {
 
 using namespace idroid::aks;
+namespace passcode = idroid::passcode;
 
 static uint8_t g_rng_seed = 0x10;
 bool fixed_rng(uint8_t* dst, size_t len) {
@@ -1063,6 +1065,205 @@ int main() {
     std::filesystem::remove_all(home2, ec);
     std::filesystem::remove_all(home3, ec);
     std::filesystem::remove_all(scratch_dir, ec);
+  }
+
+  // RFC 5869 Test Case 1 (HKDF-SHA256).
+  {
+    const std::vector<uint8_t> ikm(22, 0x0b);
+    const uint8_t salt[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+                            0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c};
+    const uint8_t info[] = {0xf0, 0xf1, 0xf2, 0xf3, 0xf4,
+                            0xf5, 0xf6, 0xf7, 0xf8, 0xf9};
+    const uint8_t want[] = {
+        0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36,
+        0x2f, 0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56,
+        0xec, 0xc4, 0xc5, 0xbf, 0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18, 0x58, 0x65};
+    uint8_t okm[sizeof want]{};
+    check(crypto::hkdf_sha256(salt, sizeof salt, ikm.data(), ikm.size(),
+                              info, sizeof info, okm, sizeof okm) &&
+              memcmp(okm, want, sizeof want) == 0,
+          "HKDF-SHA256 RFC 5869 test case 1");
+  }
+
+  // AES-256-GCM McGrew & Viega / NIST Test Case 14 (12-byte IV, empty AAD).
+  {
+    const uint8_t key[32]{};
+    const uint8_t iv[12]{};
+    const uint8_t plain[16]{};
+    const uint8_t want_ct[16] = {0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e,
+                                 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18};
+    const uint8_t want_tag[16] = {0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0,
+                                  0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19};
+    uint8_t ct[16]{}, tag[16]{}, out[16]{};
+    check(crypto::aes256_gcm_seal(key, iv, sizeof iv, nullptr, 0, plain, sizeof plain, ct, tag) &&
+              memcmp(ct, want_ct, 16) == 0 && memcmp(tag, want_tag, 16) == 0,
+          "AES-256-GCM test case 14 seal");
+    check(crypto::aes256_gcm_open(key, iv, sizeof iv, nullptr, 0, ct, sizeof ct, tag, out) &&
+              memcmp(out, plain, 16) == 0,
+          "AES-256-GCM test case 14 open");
+    tag[0] ^= 0x01;
+    check(!crypto::aes256_gcm_open(key, iv, sizeof iv, nullptr, 0, ct, sizeof ct, tag, out),
+          "AES-256-GCM rejects 1-bit tampered tag");
+  }
+
+  // AES-256-GCM McGrew & Viega / NIST Test Case 18 (60-byte non-96-bit IV + AAD).
+  {
+    const uint8_t key[32] = {
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08};
+    const uint8_t iv[60] = {
+        0x93, 0x13, 0x22, 0x5d, 0xf8, 0x84, 0x06, 0xe5, 0x55, 0x90, 0x9c, 0x5a, 0xff, 0x52, 0x69, 0xaa,
+        0x6a, 0x7a, 0x95, 0x38, 0x53, 0x4f, 0x7d, 0xa1, 0xe4, 0xc3, 0x03, 0xd2, 0xa3, 0x18, 0xa7, 0x28,
+        0xc3, 0xc0, 0xc9, 0x51, 0x56, 0x80, 0x95, 0x39, 0xfc, 0xf0, 0xe2, 0x42, 0x9a, 0x6b, 0x52, 0x54,
+        0x16, 0xae, 0xdb, 0xf5, 0xa0, 0xde, 0x6a, 0x57, 0xa6, 0x37, 0xb3, 0x9b};
+    const uint8_t aad[20] = {
+        0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed,
+        0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xab, 0xad, 0xda, 0xd2};
+    const uint8_t plain[60] = {
+        0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
+        0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72,
+        0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25,
+        0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39};
+    const uint8_t want_ct[60] = {
+        0x5a, 0x8d, 0xef, 0x2f, 0x0c, 0x9e, 0x53, 0xf1, 0xf7, 0x5d, 0x78, 0x53, 0x65, 0x9e, 0x2a, 0x20,
+        0xee, 0xb2, 0xb2, 0x2a, 0xaf, 0xde, 0x64, 0x19, 0xa0, 0x58, 0xab, 0x4f, 0x6f, 0x74, 0x6b, 0xf4,
+        0x0f, 0xc0, 0xc3, 0xb7, 0x80, 0xf2, 0x44, 0x45, 0x2d, 0xa3, 0xeb, 0xf1, 0xc5, 0xd8, 0x2c, 0xde,
+        0xa2, 0x41, 0x89, 0x97, 0x20, 0x0e, 0xf8, 0x2e, 0x44, 0xae, 0x7e, 0x3f};
+    const uint8_t want_tag[16] = {
+        0xa4, 0x4a, 0x82, 0x66, 0xee, 0x1c, 0x8e, 0xb0,
+        0xc8, 0xb5, 0xd4, 0xcf, 0x5a, 0xe9, 0xf1, 0x9a};
+    uint8_t ct[60]{}, tag[16]{}, out[60]{};
+    check(crypto::aes256_gcm_seal(key, iv, sizeof iv, aad, sizeof aad, plain, sizeof plain, ct, tag) &&
+              memcmp(ct, want_ct, 60) == 0 && memcmp(tag, want_tag, 16) == 0,
+          "AES-256-GCM test case 18 seal");
+    check(crypto::aes256_gcm_open(key, iv, sizeof iv, aad, sizeof aad, ct, sizeof ct, tag, out) &&
+              memcmp(out, plain, 60) == 0,
+          "AES-256-GCM test case 18 open");
+    // 16-byte IV round-trip sanity check (mirrors ACM transport v2 IV size).
+    const uint8_t iv16[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const uint8_t msg[7] = {'a', 'b', 'c', 'd', 'e', 'f', 0};
+    uint8_t ct7[7]{}, tag16[16]{}, pt7[7]{};
+    check(crypto::aes256_gcm_seal(key, iv16, 16, nullptr, 0, msg, 7, ct7, tag16) &&
+              crypto::aes256_gcm_open(key, iv16, 16, nullptr, 0, ct7, 7, tag16, pt7) &&
+              memcmp(pt7, msg, 7) == 0,
+          "AES-256-GCM 16-byte IV round-trip");
+  }
+
+  // PBKDF2-HMAC-SHA256 known vectors (c=1 and c=4096).
+  {
+    const uint8_t pw[] = "password";
+    const uint8_t salt[] = "salt";
+    const uint8_t want_c1[32] = {
+        0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37,
+        0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b};
+    const uint8_t want_c4096[32] = {
+        0xc5, 0xe4, 0x78, 0xd5, 0x92, 0x88, 0xc8, 0x41, 0xaa, 0x53, 0x0d, 0xb6, 0x84, 0x5c, 0x4c, 0x8d,
+        0x96, 0x28, 0x93, 0xa0, 0x01, 0xce, 0x4e, 0x11, 0xa4, 0x96, 0x38, 0x73, 0xaa, 0x98, 0x13, 0x4a};
+    uint8_t got[32]{};
+    check(passcode::pbkdf2_sha256_32(pw, 8, salt, 4, 1, got) && memcmp(got, want_c1, 32) == 0,
+          "PBKDF2-HMAC-SHA256 c=1 vector");
+    check(passcode::pbkdf2_sha256_32(pw, 8, salt, 4, 4096, got) && memcmp(got, want_c4096, 32) == 0,
+          "PBKDF2-HMAC-SHA256 c=4096 vector");
+  }
+
+  // Software passcode state persistence, DER encoding, backoff, and tamper rejection.
+  {
+    const std::string dir = std::string(std::filesystem::temp_directory_path().string()) +
+                            "/idroid-passcode-test-" + std::to_string(getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string path = dir + "/passcode.state";
+
+    passcode::State st{};
+    st.enabled = 1;
+    std::vector<uint8_t> der;
+    passcode::encode_device_state_der(st, 0, der);
+    const uint8_t want_disabled[] = {0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 3};
+    check(der.size() == sizeof want_disabled && memcmp(der.data(), want_disabled, sizeof want_disabled) == 0,
+          "passcode disabled DER is {sls:3}");
+    check(passcode::get_lock_state_bits(st) == (2u | 4u), "disabled lock state bits are 2|4");
+
+    const uint8_t pin1[] = "123456";
+    const uint8_t pin2[] = "654321";
+    st.has_passcode = 1;
+    st.locked = 1;
+    st.iterations = 1024;
+    check(passcode::make_verifier(pin1, 6, st.salt, st.verifier, st.iterations), "make_verifier");
+    check(passcode::check_verifier(pin1, 6, st.salt, st.verifier, st.iterations), "check_verifier accepts right pin");
+    check(!passcode::check_verifier(pin2, 6, st.salt, st.verifier, st.iterations), "check_verifier rejects wrong pin");
+    check(passcode::save_to_file(path, st), "save passcode.state");
+
+    passcode::State loaded{};
+    loaded.enabled = 1;
+    check(passcode::load_from_file(path, loaded) == key_store::LoadResult::kOk, "reload passcode.state");
+    check(loaded.has_passcode == 1 && loaded.iterations == 1024 &&
+              passcode::check_verifier(pin1, 6, loaded.salt, loaded.verifier, loaded.iterations),
+          "reloaded passcode verifies identically");
+    loaded.locked = 1;
+    loaded.failed_attempts = 5;
+    loaded.lockout_until_ns = 61000000000ull;
+    passcode::encode_device_state_der(loaded, 1000000000ull, der);
+    // Canonical DER SET order: len=9 ("sb"=60, "ss"=5) before len=10 ("sfa"=5, "sls"=1).
+    const uint8_t want_locked_60[] = {
+        0x31, 38,
+        0x30, 7, 0x0c, 2, 's', 'b', 0x02, 1, 60,
+        0x30, 7, 0x0c, 2, 's', 's', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'f', 'a', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 1,
+    };
+    check(der.size() == sizeof want_locked_60 &&
+              memcmp(der.data(), want_locked_60, sizeof want_locked_60) == 0,
+          "locked passcode DER canonical order (1B values)");
+    loaded.lockout_until_ns = 301000000000ull;
+    passcode::encode_device_state_der(loaded, 1000000000ull, der);
+    // With sb=300 (2B integer), "ss" (len=9) moves ahead of "sb" (len=10).
+    const uint8_t want_locked_300[] = {
+        0x31, 39,
+        0x30, 7, 0x0c, 2, 's', 's', 0x02, 1, 5,
+        0x30, 8, 0x0c, 2, 's', 'b', 0x02, 2, 0x01, 0x2c,
+        0x30, 8, 0x0c, 3, 's', 'f', 'a', 0x02, 1, 5,
+        0x30, 8, 0x0c, 3, 's', 'l', 's', 0x02, 1, 1,
+    };
+    check(der.size() == sizeof want_locked_300 &&
+              memcmp(der.data(), want_locked_300, sizeof want_locked_300) == 0,
+          "locked passcode DER canonical order (sb=300 2B integer)");
+    check(passcode::get_lock_state_bits(loaded) == (1u | 4u), "locked state bits are 1|4");
+    loaded.locked = 0;
+    check(passcode::get_lock_state_bits(loaded) == 4u, "unlocked state bits are 4");
+    check(passcode::pause_seconds(4) == 0 && passcode::pause_seconds(5) == 60 &&
+              passcode::pause_seconds(6) == 300 && passcode::pause_seconds(8) == 900 &&
+              passcode::pause_seconds(12) == 3600,
+          "passcode backoff schedule");
+
+    // Corrupt checksum fails closed.
+    FILE* f = fopen(path.c_str(), "r+b");
+    check(f != nullptr, "open passcode.state for tamper test");
+    if (f) {
+      fseek(f, 75, SEEK_SET);
+      uint8_t b = 0x55;
+      fwrite(&b, 1, 1, f);
+      fclose(f);
+    }
+    passcode::State bad{};
+    check(passcode::load_from_file(path, bad) == key_store::LoadResult::kMalformed,
+          "corrupted passcode.state returns kMalformed");
+    bad.enabled = 1;
+    bad.load_failed = 1;
+    check(passcode::get_lock_state_bits(bad) == (1u | 4u), "load_failed fails closed as locked");
+
+    // Removal deletes file.
+    passcode::clear_secret(st);
+    check(passcode::save_to_file(path, st) && !std::filesystem::exists(path),
+          "clearing passcode deletes passcode.state");
+
+    // Packed password extraction.
+    const uint8_t packed[] = {1, 0, 0, 0, 4, 0, 0, 0, '1', '2', '3', '4'};
+    const uint8_t* item = nullptr;
+    size_t ilen = 0;
+    passcode::first_packed_item(packed, sizeof packed, &item, &ilen);
+    check(item != nullptr && ilen == 4 && memcmp(item, "1234", 4) == 0, "first_packed_item extracts pin");
+    std::filesystem::remove_all(dir, ec);
   }
 
   if (failures) {

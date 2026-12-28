@@ -28,6 +28,10 @@ constexpr uint32_t kRatchetStateSize = 0x200;
 // Photos takes to mean there is nothing to ask for. Nothing is ever answered as satisfied.
 constexpr uint32_t kUnsatisfiedPasscode[] = {0, 1, 1, 1, 4, 0};
 
+// Satisfied counterpart to kUnsatisfiedPasscode: verdict 1 (satisfied), validated passcode
+// requirement (type 1, state 2 = satisfied, priority 1, 4 bytes of data = 0).
+constexpr uint32_t kSatisfiedPasscode[] = {1, 1, 2, 1, 4, 0};
+
 // Satisfied reply for verify-ACL-constraint (0x0b / 0x20) when the evaluated constraint is
 // DER BOOLEAN true (an empty-flag SecAccessControl with no passcode or biometric
 // requirement): verdict 1 (satisfied), followed by a 0-byte leaf requirement
@@ -38,6 +42,20 @@ constexpr uint32_t kSatisfiedEmpty[] = {1, 6, 2, 1, 0};
 // Unsatisfied reply with no satisfiable UI mechanism (used for DER BOOLEAN false constraints):
 // verdict 0 (not satisfied), 0-byte leaf requirement with state 1 (not met).
 constexpr uint32_t kUnsatisfiedEmpty[] = {0, 6, 1, 1, 0};
+
+// Unsatisfied biometry requirement: verdict 0 (not satisfied), type 3 (BiometryMatched:
+// Touch ID / Pearl), state 1 (not met), priority 1, 221-byte zero payload (ACMLib's
+// Util_AllocRequirement requires exactly 221 bytes for type 3). CoreAuth routes this to
+// MechanismPearl / biometrickitd, which reports no Face ID enrolled / unavailable instead
+// of claiming Face ID is set up.
+constexpr size_t kBiometryPayloadSize = 221;
+constexpr size_t kUnsatisfiedBiometrySize = 20 + kBiometryPayloadSize;
+
+inline void encode_unsatisfied_biometry(uint8_t out[kUnsatisfiedBiometrySize]) {
+  memset(out, 0, kUnsatisfiedBiometrySize);
+  const uint32_t hdr[5] = {0, 3, 1, 1, static_cast<uint32_t>(kBiometryPayloadSize)};
+  memcpy(out, hdr, sizeof hdr);
+}
 
 // Validates an external-form lookup request (commands 0x12 and 0x25): 8-byte header followed
 // by the 16-byte externalized context identifier. Sets `non_zero` when any id byte is non-zero.
@@ -141,6 +159,29 @@ inline bool device_owner_policy(const void* request, size_t size) {
   return memchr(name, 0, size - kName) && !strncmp(name, kPrefix, sizeof kPrefix - 1);
 }
 
+// Exact biometrics-only device-owner policy (no passcode fallback). iDroid has no Face ID /
+// Touch ID sensor or enrollment; returning kUnsatisfiedPasscode while a passcode is set makes
+// coreauthd report biometrics as available/enrolled, blocking Turn Passcode Off with
+// "Face ID Is Set Up".
+inline bool biometrics_only_policy(const void* request, size_t size) {
+  constexpr size_t kName = 8 + 16;
+  constexpr char kNameStr[] = "DeviceOwnerAuthenticationWithBiometrics";
+  if (size <= kName + sizeof kNameStr - 1) return false;
+  const auto* name = static_cast<const char*>(request) + kName;
+  return memchr(name, 0, size - kName) && !strcmp(name, kNameStr);
+}
+
+// Stolen Device Protection ratchet check sent by iOS Settings -> Face ID & Passcode.
+// On a device with no passcode set, returning kUnsatisfiedPasscode lets coreauthd report
+// LAErrorPasscodeNotSet rather than failing with kIOReturnUnsupported.
+inline bool ratchet_policy(const void* request, size_t size) {
+  constexpr size_t kName = 8 + 16;
+  constexpr char kNameStr[] = "BiometricRatchetAuthentication";
+  if (size <= kName + sizeof kNameStr - 1) return false;
+  const auto* name = static_cast<const char*>(request) + kName;
+  return memchr(name, 0, size - kName) && !strcmp(name, kNameStr);
+}
+
 // GetEnvironmentVariable (command 0x19): header (8 bytes) followed by the variable's u32
 // id. On macOS, SecurityAgent queries variables 16 and 20 at login for preboot/SmartCard
 // token credentials; answering them with 4 zero bytes makes SecurityAgent treat "" as a
@@ -152,6 +193,32 @@ inline bool absent_env_variable(const void* request, size_t size) {
   uint32_t id = 0;
   memcpy(&id, static_cast<const uint8_t*>(request) + 8, 4);
   return id == 16 || id == 20;
+}
+
+// GetEnvironmentVariable id 69 (ACMPoolInfo): 26-byte little-endian summary read by coreauthd
+// after context creation to track disposable and total context pool capacity:
+//   [0..1]   max total contexts
+//   [2..3]   max disposable contexts
+//   [4..5]   active total contexts
+//   [6..7]   active disposable contexts
+//   [8..9]   active persistent contexts (0)
+//   [10..25] age bucket counts (0)
+constexpr uint32_t kEnvVarPoolInfo = 69;
+constexpr size_t kPoolInfoSize = 26;
+
+inline void encode_pool_info(uint16_t max_total, uint16_t active, uint8_t out[kPoolInfoSize]) {
+  memset(out, 0, kPoolInfoSize);
+  const uint16_t max_disp = static_cast<uint16_t>((uint32_t{max_total} * 3u) / 4u);
+  const uint16_t clamped = active <= max_total ? active : max_total;
+  const uint16_t disp = active <= max_disp ? active : max_disp;
+  auto put16 = [&](size_t off, uint16_t v) {
+    out[off] = static_cast<uint8_t>(v & 0xffu);
+    out[off + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  put16(0, max_total);
+  put16(2, max_disp);
+  put16(4, clamped);
+  put16(6, disp);
 }
 
 // SEPControl's request: the command header (8 bytes: 'DRCS', 0x33, version), the context

@@ -64,6 +64,7 @@ add_executable(ikernel
   kernel/iokit.cpp
   kernel/battery.cpp
   kernel/cellular.cpp
+  kernel/callbridge.cpp
   kernel/bluetooth.cpp
   kernel/bluetooth_audio.cpp
   kernel/sensors.cpp

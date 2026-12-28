@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled, cellularGranted, shownBattery;
+    private boolean micEnabled, cellularGranted, callBridgeGranted, defaultDialerActive, shownBattery;
     private boolean restartingMac;
     private String bootstrapLiveModel;
     private boolean bootstrapLiveChecked;
@@ -194,7 +194,9 @@ public final class SettingsActivity extends Activity {
             }
         }
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this)
+                || callBridgeGranted != CallLink.granted(this)
+                || defaultDialerActive != CallLink.isDefaultDialer(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -333,6 +335,7 @@ public final class SettingsActivity extends Activity {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+        if (request == CallLink.REQUEST_DEFAULT_DIALER) render();
     }
 
     @Override
@@ -581,6 +584,10 @@ public final class SettingsActivity extends Activity {
         } else if (request == CellularLink.REQUEST) {
             if (CellularLink.granted(this)) CellularLink.toggle(this, true);
             else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
+        } else if (request == CallLink.REQUEST) {
+            if (CallLink.granted(this)) CallLink.toggle(this, true);
+            else permissionDenied(permissions, R.string.call_bridge, R.string.call_bridge_denied);
             render();
         }
     }
@@ -1343,6 +1350,11 @@ public final class SettingsActivity extends Activity {
             if (CellularLink.supported(this)) {
                 indexSetting(R.string.cellular_status,
                         "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
+            if (CallLink.supported(this)) {
+                indexSetting(R.string.call_bridge,
+                        "call dialer phone telecom callkit mute speaker 电话 拨号 通话 扬声器 静音", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (Build.VERSION.SDK_INT >= 37) {
@@ -2463,6 +2475,22 @@ public final class SettingsActivity extends Activity {
                         CellularLink.toggle(this, checked);
                         button.post(this::render);
                     });
+        }
+        callBridgeGranted = CallLink.granted(this);
+        defaultDialerActive = CallLink.isDefaultDialer(this);
+        if (CallLink.supported(this)) {
+            boolean optedIn = CallLink.optedIn(this);
+            ui.switchRow(g, getString(R.string.call_bridge),
+                    getString(optedIn && !callBridgeGranted ? R.string.call_bridge_revoked
+                            : R.string.call_bridge_detail), optedIn,
+                    (button, checked) -> {
+                        CallLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+            row(g, getString(R.string.call_default_dialer),
+                    getString(defaultDialerActive ? R.string.call_default_dialer_on
+                            : R.string.call_default_dialer_off),
+                    v -> CallLink.requestDefaultDialer(this));
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());

@@ -259,6 +259,13 @@ for platform in ios tvos; do
     echo "build-apk.sh: no build/guest-hooks/$platform"
   fi
 done
+if [ -f build/guest-callservices/idroid-callservices ]; then
+  mkdir -p "$O/assets/callservices"
+  cp build/guest-callservices/idroid-callservices "$O/assets/callservices/"
+  (cd "$O" && zip -q -r base.apk assets/callservices)
+else
+  echo "build-apk.sh: no build/guest-callservices/idroid-callservices"
+fi
 clock=build/guest-stopwatch
 if [ -s "$clock/native-clock-phone/idroid-stopwatch.dylib" ] &&
    [ -s "$clock/native-clock-watch/idroid-stopwatch.dylib" ]; then

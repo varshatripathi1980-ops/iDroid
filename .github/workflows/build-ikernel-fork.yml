@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build ikernel (fork)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [callkit-bridge, callkit-bridge-v0.13.0]
+    paths:
+      - 'kernel/callbridge.*'
+      - 'kernel/iokit.cpp'
+      - 'kernel/aks.*'
+      - 'kernel/aks_crypto.h'
+      - 'kernel/passcode.h'
+      - 'kernel/acm.h'
+      - 'kernel/main.cpp'
+      - 'kernel/iokit.h'
+      - 'tests/host/akstest.cpp'
+      - 'tests/host/callbridgetest.cpp'
+      - '.github/workflows/build-ikernel-fork.yml'
+
+env:
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests
+        run: |
+          mkdir -p build/host-test
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+            tests/host/callbridgetest.cpp kernel/callbridge.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp \
+            -o build/host-test/callbridgetest
+          ./build/host-test/callbridgetest
+          c++ -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -Ikernel \
+            tests/host/akstest.cpp -o build/host-test/akstest
+          ./build/host-test/akstest
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+      - name: Build Android arm64 ikernel
+        run: |
+          scripts/build.sh
+          file build/android/ikernel
+          ls -lh build/android/ikernel
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ikernel-arm64
+          path: build/android/ikernel
+          if-no-files-found: error

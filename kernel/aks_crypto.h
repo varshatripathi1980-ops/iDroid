@@ -55,6 +55,15 @@ inline void store_le64(uint8_t* p, uint64_t v) {
   store_le32(p + 4, static_cast<uint32_t>(v >> 32));
 }
 
+inline uint64_t load_be64(const uint8_t* p) {
+  return (uint64_t{load_be32(p)} << 32) | uint64_t{load_be32(p + 4)};
+}
+
+inline void store_be64(uint8_t* p, uint64_t v) {
+  store_be32(p, static_cast<uint32_t>(v >> 32));
+  store_be32(p + 4, static_cast<uint32_t>(v));
+}
+
 inline uint32_t rotl32(uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); }
 inline uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
 
@@ -821,6 +830,166 @@ inline bool chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12
   if (!ok) return false;
   if (cipher_len) detail::chacha20_xor(key, 1, nonce, cipher, plain_out, cipher_len);
   return true;
+}
+
+// ---- HKDF-SHA256 (RFC 5869) & AES-256-GCM (NIST SP 800-38D) --------------------------------
+
+inline bool hkdf_sha256(const uint8_t* salt, size_t salt_len,
+                        const uint8_t* ikm, size_t ikm_len,
+                        const uint8_t* info, size_t info_len,
+                        uint8_t* out, size_t out_len) {
+  if (!out || out_len == 0 || out_len > 255u * 32u) return false;
+  static constexpr uint8_t kZeroSalt[32] = {};
+  const uint8_t* s = (salt && salt_len) ? salt : kZeroSalt;
+  const size_t sl = (salt && salt_len) ? salt_len : sizeof kZeroSalt;
+  uint8_t prk[32];
+  hmac_sha256(s, sl, ikm, ikm_len, prk);
+  uint8_t prev[32]{};
+  size_t prev_len = 0;
+  size_t done = 0;
+  uint8_t ctr = 1;
+  std::vector<uint8_t> buf;
+  while (done < out_len) {
+    buf.clear();
+    if (prev_len) buf.insert(buf.end(), prev, prev + prev_len);
+    if (info && info_len) buf.insert(buf.end(), info, info + info_len);
+    buf.push_back(ctr++);
+    hmac_sha256(prk, sizeof prk, buf.data(), buf.size(), prev);
+    prev_len = sizeof prev;
+    const size_t take = (out_len - done < 32) ? (out_len - done) : 32;
+    memcpy(out + done, prev, take);
+    done += take;
+  }
+  if (!buf.empty()) secure_zero(buf.data(), buf.size());
+  secure_zero(prev, sizeof prev);
+  secure_zero(prk, sizeof prk);
+  return true;
+}
+
+namespace detail {
+
+inline void ghash_mul(const uint8_t x[16], const uint8_t y[16], uint8_t out[16]) {
+  uint64_t z0 = 0, z1 = 0;
+  uint64_t v0 = load_be64(y), v1 = load_be64(y + 8);
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t b = x[i];
+    for (int bit = 7; bit >= 0; --bit) {
+      if ((b >> bit) & 1u) {
+        z0 ^= v0;
+        z1 ^= v1;
+      }
+      const uint64_t lsb = v1 & 1u;
+      v1 = (v1 >> 1) | (v0 << 63);
+      v0 >>= 1;
+      if (lsb) v0 ^= 0xe100000000000000ull;
+    }
+  }
+  store_be64(out, z0);
+  store_be64(out + 8, z1);
+}
+
+inline void ghash_update(const uint8_t h[16], uint8_t acc[16], const uint8_t* data, size_t len) {
+  size_t off = 0;
+  while (off + 16 <= len) {
+    for (int i = 0; i < 16; ++i) acc[i] ^= data[off + i];
+    ghash_mul(acc, h, acc);
+    off += 16;
+  }
+  if (off < len) {
+    for (size_t i = 0; i < len - off; ++i) acc[i] ^= data[off + i];
+    ghash_mul(acc, h, acc);
+  }
+}
+
+inline void ghash_compute(const uint8_t h[16], const uint8_t* aad, size_t aad_len,
+                          const uint8_t* data, size_t data_len, uint8_t out[16]) {
+  memset(out, 0, 16);
+  if (aad && aad_len) ghash_update(h, out, aad, aad_len);
+  if (data && data_len) ghash_update(h, out, data, data_len);
+  uint8_t lens[16];
+  store_be64(lens, static_cast<uint64_t>(aad_len) * 8u);
+  store_be64(lens + 8, static_cast<uint64_t>(data_len) * 8u);
+  ghash_update(h, out, lens, sizeof lens);
+}
+
+inline void gcm_inc32(uint8_t ctr[16]) {
+  store_be32(ctr + 12, load_be32(ctr + 12) + 1u);
+}
+
+inline void gcm_j0(const uint8_t h[16], const uint8_t* iv, size_t iv_len, uint8_t j0[16]) {
+  if (iv_len == 12) {
+    memcpy(j0, iv, 12);
+    j0[12] = 0;
+    j0[13] = 0;
+    j0[14] = 0;
+    j0[15] = 1;
+  } else {
+    ghash_compute(h, nullptr, 0, iv, iv_len, j0);
+  }
+}
+
+inline void gcm_ctr_crypt(const uint8_t rk[240], const uint8_t j0[16],
+                          const uint8_t* in, uint8_t* out, size_t len) {
+  uint8_t ctr[16], ks[16];
+  memcpy(ctr, j0, 16);
+  size_t off = 0;
+  while (off < len) {
+    gcm_inc32(ctr);
+    aes256_encrypt_block_rk(rk, ctr, ks);
+    const size_t take = (len - off < 16) ? (len - off) : 16;
+    for (size_t i = 0; i < take; ++i) out[off + i] = static_cast<uint8_t>(in[off + i] ^ ks[i]);
+    off += take;
+  }
+  secure_zero(ctr, sizeof ctr);
+  secure_zero(ks, sizeof ks);
+}
+
+}  // namespace detail
+
+inline bool aes256_gcm_seal(const uint8_t key[32], const uint8_t* iv, size_t iv_len,
+                            const uint8_t* aad, size_t aad_len,
+                            const uint8_t* plain, size_t plain_len,
+                            uint8_t* cipher_out, uint8_t tag_out[16]) {
+  if (!key || !iv || iv_len == 0 || !tag_out) return false;
+  if (plain_len && (!plain || !cipher_out)) return false;
+  uint8_t rk[240], zero[16]{}, h[16], j0[16], s[16], ej0[16];
+  detail::aes256_expand_key(key, rk);
+  detail::aes256_encrypt_block_rk(rk, zero, h);
+  detail::gcm_j0(h, iv, iv_len, j0);
+  if (plain_len) detail::gcm_ctr_crypt(rk, j0, plain, cipher_out, plain_len);
+  detail::ghash_compute(h, aad, aad_len, cipher_out, plain_len, s);
+  detail::aes256_encrypt_block_rk(rk, j0, ej0);
+  for (int i = 0; i < 16; ++i) tag_out[i] = static_cast<uint8_t>(s[i] ^ ej0[i]);
+  secure_zero(rk, sizeof rk);
+  secure_zero(h, sizeof h);
+  secure_zero(j0, sizeof j0);
+  secure_zero(s, sizeof s);
+  secure_zero(ej0, sizeof ej0);
+  return true;
+}
+
+inline bool aes256_gcm_open(const uint8_t key[32], const uint8_t* iv, size_t iv_len,
+                            const uint8_t* aad, size_t aad_len,
+                            const uint8_t* cipher, size_t cipher_len,
+                            const uint8_t tag[16], uint8_t* plain_out) {
+  if (!key || !iv || iv_len == 0 || !tag) return false;
+  if (cipher_len && (!cipher || !plain_out)) return false;
+  uint8_t rk[240], zero[16]{}, h[16], j0[16], s[16], ej0[16], expected[16];
+  detail::aes256_expand_key(key, rk);
+  detail::aes256_encrypt_block_rk(rk, zero, h);
+  detail::gcm_j0(h, iv, iv_len, j0);
+  detail::ghash_compute(h, aad, aad_len, cipher, cipher_len, s);
+  detail::aes256_encrypt_block_rk(rk, j0, ej0);
+  for (int i = 0; i < 16; ++i) expected[i] = static_cast<uint8_t>(s[i] ^ ej0[i]);
+  const bool ok = ct_memeq(expected, tag, 16);
+  if (ok && cipher_len) detail::gcm_ctr_crypt(rk, j0, cipher, plain_out, cipher_len);
+  secure_zero(rk, sizeof rk);
+  secure_zero(h, sizeof h);
+  secure_zero(j0, sizeof j0);
+  secure_zero(s, sizeof s);
+  secure_zero(ej0, sizeof ej0);
+  secure_zero(expected, sizeof expected);
+  return ok;
 }
 
 }  // namespace idroid::aks::crypto
