@@ -6,6 +6,7 @@ on:
   push:
     branches: [callkit-bridge, callkit-bridge-v0.13.0]
     paths:
+      - 'kernel/bsd_sysctl.cpp'
       - 'kernel/callbridge.*'
       - 'kernel/iokit.cpp'
       - 'kernel/aks.*'

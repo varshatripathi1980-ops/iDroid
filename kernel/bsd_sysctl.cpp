@@ -435,9 +435,9 @@ Sys motion_value(const uint64_t* a) {
 constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr int kCellularOid = 0x1ff8;
 constexpr char kCallName[] = "net.idroid.call";
-constexpr int kCallOid = 0x1ff7;
+constexpr int kCallOid = 0x1ff5;
 constexpr char kCallStateName[] = "net.idroid.call.state";
-constexpr int kCallStateOid = 0x1ff6;
+constexpr int kCallStateOid = 0x1ff4;
 
 // net.idroid.call: write-only authenticated call command channel (kernel/callbridge.h) for
 // guest/callservices, on an iPhone and for root only when --call-socket is active.
