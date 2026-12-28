@@ -226,6 +226,7 @@ static void add_class_if_present(NSMutableSet* set, const char* name) {
 
 static void dump_protocol_methods(const char* name);
 static BOOL protocol_has_selector(Protocol* proto, SEL sel);
+static NSMethodSignature* protocol_signature_for_selector(Protocol* proto, SEL sel);
 
 static void configure_client_interface(id iface) {
   if (!iface) return;
