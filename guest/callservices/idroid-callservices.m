@@ -676,6 +676,10 @@ static void introspect_callkit(void) {
   dump_matching_class_methods("CXCallController", "interface");
   dump_matching_class_methods("CXCallSource", "interface");
   dump_matching_class_methods("CXXPCCallSource", "interface");
+  dump_matching_instance_methods("CXCall", "set");
+  dump_matching_instance_methods("CXProvider", "Audio");
+  dump_matching_instance_methods("CXProvider", "handle");
+  dump_protocol_recursive_depth(NSProtocolFromString(@"CXProviderVendorProtocol"), 0);
   void* pk = dlopen("/System/Library/Frameworks/PushKit.framework/PushKit", RTLD_NOW);
   audit_log("dlopen PushKit: %s", pk ? "ok" : "missing");
   if (pk) {
@@ -748,6 +752,559 @@ static void log_ck_invocation(const char* tag, NSInvocation* inv) {
   }
   audit_log("%s sel=%s args=[%.1536s]", tag, sel_getName(inv.selector), details.UTF8String);
 }
+
+static pthread_mutex_t g_ck_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber*, NSMutableArray*>* g_ck_provider_conns;
+static NSMutableDictionary<NSNumber*, NSMutableArray*>* g_ck_ctrl_conns;
+static NSMutableDictionary<NSNumber*, NSMutableDictionary<NSString*, id>*>* g_ck_calls;
+static NSMutableDictionary<NSNumber*, NSMutableDictionary<NSString*, id>*>* g_ck_call_owner;
+
+enum {
+  kTrackNone = 0,
+  kTrackTUServer = 1,
+  kTrackCKProvider = 2,
+  kTrackCKController = 3,
+};
+
+static void ck_track_add(NSMutableDictionary<NSNumber*, NSMutableArray*>** map_ptr,
+                         int pid, id conn) {
+  if (pid <= 0 || !conn) return;
+  NSNumber* key = @(pid);
+  pthread_mutex_lock(&g_ck_lock);
+  if (!*map_ptr) *map_ptr = [NSMutableDictionary new];
+  NSMutableArray* list = (*map_ptr)[key];
+  if (!list) {
+    list = [NSMutableArray new];
+    (*map_ptr)[key] = list;
+  }
+  [list addObject:conn];
+  pthread_mutex_unlock(&g_ck_lock);
+}
+
+static void ck_track_remove(NSMutableDictionary<NSNumber*, NSMutableArray*>* map,
+                            int pid, id conn) {
+  if (!map || pid <= 0 || !conn) return;
+  NSNumber* key = @(pid);
+  pthread_mutex_lock(&g_ck_lock);
+  NSMutableArray* list = map[key];
+  if (list) {
+    [list removeObject:conn];
+    if (list.count == 0) {
+      [map removeObjectForKey:key];
+      if (map == g_ck_provider_conns) {
+        [g_ck_calls removeObjectForKey:key];
+        [g_ck_call_owner removeObjectForKey:key];
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_ck_lock);
+}
+
+static id ck_current_conn(void) {
+  if (!g_xpc_connection_cls) return nil;
+  return call_id_0((id)g_xpc_connection_cls, "currentConnection");
+}
+
+static int ck_current_pid(id* out_conn) {
+  id conn = ck_current_conn();
+  if (out_conn) *out_conn = conn;
+  return conn ? call_int_0(conn, "processIdentifier") : 0;
+}
+
+static id ck_build_call(NSUUID* uuid, BOOL outgoing, BOOL has_connected,
+                        BOOL has_ended, BOOL on_hold, BOOL has_started_connecting) {
+  if (!uuid) return nil;
+  Class cls = NSClassFromString(@"CXCall");
+  if (!cls) return nil;
+  @try {
+    id call = alloc_init_with_obj(cls, "initWithUUID:", uuid);
+    if (!call) return nil;
+    call_void_bool(call, "setOutgoing:", outgoing);
+    call_void_bool(call, "setOnHold:", on_hold);
+    call_void_bool(call, "setHasConnected:", has_connected);
+    call_void_bool(call, "setHasEnded:", has_ended);
+    call_void_bool(call, "setHasStartedConnecting:", has_started_connecting);
+    NSError* err = nil;
+    NSData* archived = [NSKeyedArchiver archivedDataWithRootObject:call
+                                             requiringSecureCoding:YES
+                                                             error:&err];
+    if (!archived) {
+      audit_log("ck_build_call: NSSecureCoding failed: %s", safe_desc(err).UTF8String);
+      return nil;
+    }
+    return call;
+  } @catch (NSException* ex) {
+    audit_log("ck_build_call threw %s: %s",
+              ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+    return nil;
+  }
+}
+
+static id ck_copy_or_create_call(int pid, NSUUID* uuid, BOOL create_outgoing,
+                                 BOOL* created_out) {
+  if (created_out) *created_out = NO;
+  if (pid <= 0 || !uuid) return nil;
+  NSNumber* pkey = @(pid);
+  NSString* ustr = uuid.UUIDString;
+  id call = nil;
+  pthread_mutex_lock(&g_ck_lock);
+  if (!g_ck_calls) g_ck_calls = [NSMutableDictionary new];
+  NSMutableDictionary<NSString*, id>* calls = g_ck_calls[pkey];
+  if (!calls) {
+    calls = [NSMutableDictionary new];
+    g_ck_calls[pkey] = calls;
+  }
+  call = calls[ustr];
+  pthread_mutex_unlock(&g_ck_lock);
+  if (!call && create_outgoing) {
+    call = ck_build_call(uuid, YES, NO, NO, NO, NO);
+    if (call) {
+      pthread_mutex_lock(&g_ck_lock);
+      if (!g_ck_calls[pkey]) g_ck_calls[pkey] = [NSMutableDictionary new];
+      g_ck_calls[pkey][ustr] = call;
+      pthread_mutex_unlock(&g_ck_lock);
+      if (created_out) *created_out = YES;
+    }
+  }
+  return call;
+}
+
+static void ck_store_call(int pid, NSUUID* uuid, id call, id owner_conn) {
+  if (pid <= 0 || !uuid || !call) return;
+  NSNumber* pkey = @(pid);
+  NSString* ustr = uuid.UUIDString;
+  pthread_mutex_lock(&g_ck_lock);
+  if (!g_ck_calls) g_ck_calls = [NSMutableDictionary new];
+  if (!g_ck_calls[pkey]) g_ck_calls[pkey] = [NSMutableDictionary new];
+  g_ck_calls[pkey][ustr] = call;
+  if (owner_conn) {
+    if (!g_ck_call_owner) g_ck_call_owner = [NSMutableDictionary new];
+    if (!g_ck_call_owner[pkey]) g_ck_call_owner[pkey] = [NSMutableDictionary new];
+    g_ck_call_owner[pkey][ustr] = owner_conn;
+  }
+  pthread_mutex_unlock(&g_ck_lock);
+}
+
+static id ck_remove_call(int pid, NSUUID* uuid) {
+  if (pid <= 0 || !uuid) return nil;
+  NSNumber* pkey = @(pid);
+  NSString* ustr = uuid.UUIDString;
+  id call = nil;
+  pthread_mutex_lock(&g_ck_lock);
+  call = g_ck_calls[pkey][ustr];
+  [g_ck_calls[pkey] removeObjectForKey:ustr];
+  [g_ck_call_owner[pkey] removeObjectForKey:ustr];
+  pthread_mutex_unlock(&g_ck_lock);
+  return call;
+}
+
+static void ck_notify_controllers(int pid, id call, BOOL remove_it) {
+  if (pid <= 0 || !call) return;
+  NSNumber* pkey = @(pid);
+  NSArray* conns = nil;
+  pthread_mutex_lock(&g_ck_lock);
+  if (g_ck_ctrl_conns[pkey].count > 0) conns = [g_ck_ctrl_conns[pkey] copy];
+  pthread_mutex_unlock(&g_ck_lock);
+  if (conns.count == 0) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    for (id conn in conns) {
+      @try {
+        id proxy = call_id_1(conn, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
+          audit_log("callcontrollerhost pid=%d callback error: %s",
+                    pid, safe_desc(err).UTF8String);
+        });
+        if (!proxy) continue;
+        if (remove_it) call_void_1(proxy, "removeCall:", call);
+        else call_void_1(proxy, "addOrUpdateCall:", call);
+      } @catch (NSException* ex) {
+        audit_log("callcontrollerhost pid=%d callback threw %s: %s",
+                  pid, ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+      }
+    }
+  });
+}
+
+static BOOL ck_commit_transaction_to_provider(int pid, id transaction, NSUUID* hint_uuid) {
+  if (pid <= 0 || !transaction) return NO;
+  NSNumber* pkey = @(pid);
+  id target = nil;
+  pthread_mutex_lock(&g_ck_lock);
+  if (hint_uuid) target = g_ck_call_owner[pkey][hint_uuid.UUIDString];
+  if (!target && g_ck_provider_conns[pkey].count > 0) {
+    target = [g_ck_provider_conns[pkey] lastObject];
+  }
+  pthread_mutex_unlock(&g_ck_lock);
+  if (!target) {
+    audit_log("callkit pid=%d commitTransaction: no live callsourcehost conn", pid);
+    return NO;
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @try {
+      id proxy = call_id_1(target, "remoteObjectProxyWithErrorHandler:", (id)^(NSError* err) {
+        audit_log("callsourcehost pid=%d commitTransaction error: %s",
+                  pid, safe_desc(err).UTF8String);
+      });
+      if (!proxy) return;
+      call_void_1(proxy, "commitTransaction:", transaction);
+      audit_log("callsourcehost pid=%d sent commitTransaction: %s",
+                pid, redact_obj_summary(transaction).UTF8String);
+    } @catch (NSException* ex) {
+      audit_log("callsourcehost pid=%d commitTransaction threw %s: %s",
+                pid, ex.name.UTF8String ?: "", ex.reason.UTF8String ?: "");
+    }
+  });
+  return YES;
+}
+
+static NSUUID* ck_apply_transaction_state(int pid, id transaction) {
+  NSUUID* first_uuid = nil;
+  id actions = transaction ? call_id_0(transaction, "actions") : nil;
+  if (![actions isKindOfClass:[NSArray class]]) return nil;
+  Class start_cls = NSClassFromString(@"CXStartCallAction");
+  Class answer_cls = NSClassFromString(@"CXAnswerCallAction");
+  Class end_cls = NSClassFromString(@"CXEndCallAction");
+  Class held_cls = NSClassFromString(@"CXSetHeldCallAction");
+  for (id action in (NSArray*)actions) {
+    id uobj = call_id_0(action, "callUUID");
+    NSUUID* uuid = [uobj isKindOfClass:[NSUUID class]] ? (NSUUID*)uobj : nil;
+    if (!uuid) continue;
+    if (!first_uuid) first_uuid = uuid;
+    if (start_cls && [action isKindOfClass:start_cls]) {
+      id call = ck_build_call(uuid, YES, NO, NO, NO, NO);
+      if (call) {
+        ck_store_call(pid, uuid, call, nil);
+        ck_notify_controllers(pid, call, NO);
+      }
+    } else if (answer_cls && [action isKindOfClass:answer_cls]) {
+      id call = ck_copy_or_create_call(pid, uuid, NO, NULL);
+      if (call) {
+        call_void_bool(call, "setHasConnected:", YES);
+        ck_notify_controllers(pid, call, NO);
+      }
+    } else if (held_cls && [action isKindOfClass:held_cls]) {
+      id call = ck_copy_or_create_call(pid, uuid, NO, NULL);
+      if (call) {
+        call_void_bool(call, "setOnHold:", call_bool_0(action, "isOnHold"));
+        ck_notify_controllers(pid, call, NO);
+      }
+    } else if (end_cls && [action isKindOfClass:end_cls]) {
+      id call = ck_copy_or_create_call(pid, uuid, NO, NULL);
+      if (call) call_void_bool(call, "setHasEnded:", YES);
+    }
+  }
+  return first_uuid;
+}
+
+@interface IDroidCallKitProviderServer : NSObject
+@property(nonatomic, assign) Protocol* serverProtocol;
+@end
+
+@implementation IDroidCallKitProviderServer
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if ([super respondsToSelector:aSelector]) return YES;
+  return self.serverProtocol && protocol_has_selector(self.serverProtocol, aSelector);
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+  NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+  if (sig) return sig;
+  return self.serverProtocol ? protocol_signature_for_selector(self.serverProtocol, aSelector) : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation*)anInvocation {
+  log_ck_invocation("callsourcehost", anInvocation);
+}
+
+- (void)registerWithConfiguration:(id)configuration {
+  (void)configuration;
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (pid > 0 && conn) {
+    NSNumber* pkey = @(pid);
+    pthread_mutex_lock(&g_ck_lock);
+    if (!g_ck_provider_conns) g_ck_provider_conns = [NSMutableDictionary new];
+    NSMutableArray* list = g_ck_provider_conns[pkey];
+    if (!list) {
+      list = [NSMutableArray new];
+      g_ck_provider_conns[pkey] = list;
+    }
+    [list removeObject:conn];
+    [list addObject:conn];
+    pthread_mutex_unlock(&g_ck_lock);
+  }
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d registerWithConfiguration: conn=%p",
+              pid, (__bridge void*)conn);
+}
+
+- (void)requestTransaction:(id)transaction completionHandler:(void (^)(NSError*))completion {
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d requestTransaction: %s",
+              pid, redact_obj_summary(transaction).UTF8String);
+  NSUUID* hint = ck_apply_transaction_state(pid, transaction);
+  BOOL ok = ck_commit_transaction_to_provider(pid, transaction, hint);
+  if (completion) {
+    completion(ok ? nil : [NSError errorWithDomain:@"com.apple.CallKit.error.requesttransaction"
+                                              code:1
+                                          userInfo:nil]);
+  }
+}
+
+- (void)actionCompleted:(id)action completionHandler:(void (^)(NSError*))completion {
+  int pid = ck_current_pid(NULL);
+  NSString* cls = action ? (NSStringFromClass([action class]) ?: @"?") : @"nil";
+  id uobj = action ? call_id_0(action, "callUUID") : nil;
+  NSUUID* uuid = [uobj isKindOfClass:[NSUUID class]] ? (NSUUID*)uobj : nil;
+  BOOL complete = action ? call_bool_0(action, "isComplete") : NO;
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d actionCompleted: %s uuid=%s complete=%d",
+              pid, cls.UTF8String, uuid ? uuid.UUIDString.UTF8String : "<none>", complete ? 1 : 0);
+  if (uuid) {
+    Class end_cls = NSClassFromString(@"CXEndCallAction");
+    Class start_cls = NSClassFromString(@"CXStartCallAction");
+    Class answer_cls = NSClassFromString(@"CXAnswerCallAction");
+    if (end_cls && [action isKindOfClass:end_cls]) {
+      id call = ck_remove_call(pid, uuid);
+      if (call) {
+        call_void_bool(call, "setHasEnded:", YES);
+        ck_notify_controllers(pid, call, YES);
+      }
+    } else if (start_cls && [action isKindOfClass:start_cls]) {
+      id call = ck_copy_or_create_call(pid, uuid, YES, NULL);
+      if (call) {
+        call_void_bool(call, "setHasStartedConnecting:", YES);
+        ck_notify_controllers(pid, call, NO);
+      }
+    } else if (answer_cls && [action isKindOfClass:answer_cls]) {
+      id call = ck_copy_or_create_call(pid, uuid, NO, NULL);
+      if (call) {
+        call_void_bool(call, "setHasConnected:", YES);
+        ck_notify_controllers(pid, call, NO);
+      }
+    }
+  }
+  if (completion) completion(nil);
+}
+
+- (void)reportNewIncomingCallWithUUID:(NSUUID*)uuid
+                               update:(id)update
+                                reply:(void (^)(NSError*))reply {
+  (void)update;
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportNewIncomingCallWithUUID: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+  if (uuid) {
+    id call = ck_build_call(uuid, NO, NO, NO, NO, NO);
+    if (call) {
+      ck_store_call(pid, uuid, call, conn);
+      ck_notify_controllers(pid, call, NO);
+    }
+  }
+  if (reply) reply(nil);
+}
+
+- (void)reportNewOutgoingCallWithUUID:(NSUUID*)uuid update:(id)update {
+  (void)update;
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportNewOutgoingCallWithUUID: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+  if (uuid) {
+    id call = ck_build_call(uuid, YES, NO, NO, NO, NO);
+    if (call) {
+      ck_store_call(pid, uuid, call, conn);
+      ck_notify_controllers(pid, call, NO);
+    }
+  }
+}
+
+- (void)reportOutgoingCallWithUUID:(NSUUID*)uuid startedConnectingAtDate:(NSDate*)date {
+  (void)date;
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportOutgoingConnecting: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+  id call = ck_copy_or_create_call(pid, uuid, YES, NULL);
+  if (call) {
+    call_void_bool(call, "setHasStartedConnecting:", YES);
+    ck_store_call(pid, uuid, call, conn);
+    ck_notify_controllers(pid, call, NO);
+  }
+}
+
+- (void)reportOutgoingCallWithUUID:(NSUUID*)uuid sentInvitationAtDate:(NSDate*)date {
+  (void)date;
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportOutgoingSentInvitation: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+}
+
+- (void)reportOutgoingCallWithUUID:(NSUUID*)uuid connectedAtDate:(NSDate*)date {
+  (void)date;
+  id conn = nil;
+  int pid = ck_current_pid(&conn);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportOutgoingConnected: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+  id call = ck_copy_or_create_call(pid, uuid, YES, NULL);
+  if (call) {
+    call_void_bool(call, "setHasStartedConnecting:", YES);
+    call_void_bool(call, "setHasConnected:", YES);
+    ck_store_call(pid, uuid, call, conn);
+    ck_notify_controllers(pid, call, NO);
+  }
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid updated:(id)update {
+  (void)update;
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportCallUpdated: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid
+               endedAtDate:(NSDate*)date
+             privateReason:(long long)reason
+            failureContext:(id)ctx {
+  (void)date;
+  (void)ctx;
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportCallEnded: %s reason=%lld",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>", reason);
+  if (uuid) {
+    id call = ck_remove_call(pid, uuid);
+    if (call) {
+      call_void_bool(call, "setHasEnded:", YES);
+      ck_notify_controllers(pid, call, YES);
+    }
+  }
+}
+
+- (void)reportAudioFinishedForCallWithUUID:(NSUUID*)uuid {
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot())
+    audit_log("callsourcehost pid=%d reportAudioFinished: %s",
+              pid, uuid ? uuid.UUIDString.UTF8String : "<none>");
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid receivedDTMFUpdate:(id)dtmf {
+  (void)uuid;
+  (void)dtmf;
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid changedMeterLevel:(float)level forDirection:(long long)dir {
+  (void)uuid;
+  (void)level;
+  (void)dir;
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid changedFrequencyData:(NSData*)data forDirection:(long long)dir {
+  (void)uuid;
+  (void)data;
+  (void)dir;
+}
+
+- (void)reportCallWithUUID:(NSUUID*)uuid
+     crossDeviceIdentifier:(NSString*)xid
+    changedBytesOfDataUsed:(long long)bytes {
+  (void)uuid;
+  (void)xid;
+  (void)bytes;
+}
+
+@end
+
+@interface IDroidCallKitControllerServer : NSObject
+@property(nonatomic, assign) Protocol* serverProtocol;
+@end
+
+@implementation IDroidCallKitControllerServer
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if ([super respondsToSelector:aSelector]) return YES;
+  return self.serverProtocol && protocol_has_selector(self.serverProtocol, aSelector);
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+  NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+  if (sig) return sig;
+  return self.serverProtocol ? protocol_signature_for_selector(self.serverProtocol, aSelector) : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation*)anInvocation {
+  log_ck_invocation("callcontrollerhost", anInvocation);
+}
+
+- (void)requestCalls:(void (^)(NSArray*))reply {
+  int pid = ck_current_pid(NULL);
+  NSArray* list = @[];
+  pthread_mutex_lock(&g_ck_lock);
+  if (g_ck_calls[@(pid)].count > 0) list = [g_ck_calls[@(pid)] allValues];
+  pthread_mutex_unlock(&g_ck_lock);
+  if (take_log_slot())
+    audit_log("callcontrollerhost pid=%d requestCalls -> %lu",
+              pid, (unsigned long)list.count);
+  if (reply) reply(list);
+}
+
+- (void)requestTransaction:(id)transaction reply:(void (^)(NSError*))reply {
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot())
+    audit_log("callcontrollerhost pid=%d requestTransaction: %s",
+              pid, redact_obj_summary(transaction).UTF8String);
+  NSUUID* hint = ck_apply_transaction_state(pid, transaction);
+  BOOL ok = ck_commit_transaction_to_provider(pid, transaction, hint);
+  if (reply) {
+    reply(ok ? nil : [NSError errorWithDomain:@"com.apple.CallKit.error.requesttransaction"
+                                         code:1
+                                     userInfo:nil]);
+  }
+}
+
+@end
+
+@interface IDroidVoIPServer : NSObject
+@property(nonatomic, assign) Protocol* serverProtocol;
+@end
+
+@implementation IDroidVoIPServer
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if ([super respondsToSelector:aSelector]) return YES;
+  return self.serverProtocol && protocol_has_selector(self.serverProtocol, aSelector);
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+  NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+  if (sig) return sig;
+  return self.serverProtocol ? protocol_signature_for_selector(self.serverProtocol, aSelector) : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation*)anInvocation {
+  log_ck_invocation("callservices-voip", anInvocation);
+}
+
+- (void)voipRegister {
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot()) audit_log("callservices-voip pid=%d voipRegister", pid);
+}
+
+- (void)voipUnregister {
+  int pid = ck_current_pid(NULL);
+  if (take_log_slot()) audit_log("callservices-voip pid=%d voipUnregister", pid);
+}
+
+@end
 
 @interface IDroidCallKitProbeServer : NSObject
 @property(nonatomic, copy) NSString* tag;
@@ -1852,7 +2409,7 @@ static id build_call_capabilities_state(void) {
 @property(nonatomic, strong) id exportedInterface;
 @property(nonatomic, strong) id exportedObject;
 @property(nonatomic, strong) id remoteInterface;
-@property(nonatomic, assign) BOOL trackServerConnection;
+@property(nonatomic, assign) int trackKind;
 @end
 
 @implementation IDroidListenerDelegate
@@ -1872,13 +2429,17 @@ static id build_call_capabilities_state(void) {
     call_void_1(conn, "setExportedInterface:", self.exportedInterface);
     call_void_1(conn, "setExportedObject:", self.exportedObject);
     if (self.remoteInterface) call_void_1(conn, "setRemoteObjectInterface:", self.remoteInterface);
-    BOOL track = self.trackServerConnection;
+    int track = self.trackKind;
     __weak id weak_conn = conn;
-    if (track) {
+    if (track == kTrackTUServer) {
       pthread_mutex_lock(&g_state_lock);
       if (!g_server_connections) g_server_connections = [NSMutableArray new];
       [g_server_connections addObject:conn];
       pthread_mutex_unlock(&g_state_lock);
+    } else if (track == kTrackCKProvider) {
+      ck_track_add(&g_ck_provider_conns, pid, conn);
+    } else if (track == kTrackCKController) {
+      ck_track_add(&g_ck_ctrl_conns, pid, conn);
     }
     NSString* svc = self.serviceName;
     void* conn_ptr = (__bridge void*)conn;
@@ -1886,11 +2447,15 @@ static id build_call_capabilities_state(void) {
       audit_log("nsxpc %s conn=%p pid=%d interrupted", svc.UTF8String, conn_ptr, pid);
     });
     call_void_1(conn, "setInvalidationHandler:", ^{
-      if (track) {
-        id strong_conn = weak_conn;
+      id strong_conn = weak_conn;
+      if (track == kTrackTUServer) {
         pthread_mutex_lock(&g_state_lock);
         if (strong_conn) [g_server_connections removeObject:strong_conn];
         pthread_mutex_unlock(&g_state_lock);
+      } else if (track == kTrackCKProvider) {
+        ck_track_remove(g_ck_provider_conns, pid, strong_conn);
+      } else if (track == kTrackCKController) {
+        ck_track_remove(g_ck_ctrl_conns, pid, strong_conn);
       }
       audit_log("nsxpc %s conn=%p pid=%d invalidated", svc.UTF8String, conn_ptr, pid);
     });
@@ -1906,7 +2471,7 @@ static id build_call_capabilities_state(void) {
 @end
 
 static void start_nsxpc_service(NSString* name, id exported_interface, id exported_object,
-                                id remote_interface, BOOL track_server_conn) {
+                                id remote_interface, int track_kind) {
   id listener = alloc_init_with_obj(g_xpc_listener_cls, "initWithMachServiceName:", name);
   if (!listener) {
     audit_log("nsxpc cannot create listener for %s", name.UTF8String);
@@ -1917,7 +2482,7 @@ static void start_nsxpc_service(NSString* name, id exported_interface, id export
   delegate.exportedInterface = exported_interface;
   delegate.exportedObject = exported_object;
   delegate.remoteInterface = remote_interface;
-  delegate.trackServerConnection = track_server_conn;
+  delegate.trackKind = track_kind;
   call_void_1(listener, "setDelegate:", delegate);
   call_void_0(listener, "resume");
   retain_obj(delegate);
@@ -1994,7 +2559,7 @@ int main(void) {
     }
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller",
-                        state_iface, state_server, g_client_iface, YES);
+                        state_iface, state_server, g_client_iface, kTrackTUServer);
 
     IDroidCallProviderServer* provider_server = [IDroidCallProviderServer new];
     Protocol* provider_proto = NSProtocolFromString(@"TUCallProviderManagerXPCServer");
@@ -2013,7 +2578,7 @@ int main(void) {
         sizeof(kProviderIfaceCandidates) / sizeof(kProviderIfaceCandidates[0]));
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager",
-                        provider_iface, provider_server, nil, NO);
+                        provider_iface, provider_server, nil, kTrackNone);
 
     IDroidCallCapabilitiesServer* caps_server = [IDroidCallCapabilitiesServer new];
     Protocol* caps_proto = NSProtocolFromString(@"TUCallCapabilitiesXPCServer");
@@ -2031,12 +2596,11 @@ int main(void) {
         sizeof(kCapsIfaceCandidates) / sizeof(kCapsIfaceCandidates[0]));
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callcapabilities",
-                        caps_iface, caps_server, nil, NO);
+                        caps_iface, caps_server, nil, kTrackNone);
 
     introspect_callkit();
 
-    IDroidCallKitProbeServer* ck_source_server = [IDroidCallKitProbeServer new];
-    ck_source_server.tag = @"callsourcehost";
+    IDroidCallKitProviderServer* ck_source_server = [IDroidCallKitProviderServer new];
     Protocol* ck_src_host_proto = NSProtocolFromString(@"CXProviderHostProtocol");
     Protocol* ck_src_vendor_proto = NSProtocolFromString(@"CXProviderVendorProtocol");
     ck_source_server.serverProtocol = ck_src_host_proto;
@@ -2049,10 +2613,9 @@ int main(void) {
     id ck_src_host_iface = find_interface(ck_src_host_proto, kCkSrcHostCands, 2);
     id ck_src_vendor_iface = find_interface(ck_src_vendor_proto, kCkSrcVendorCands, 2);
     start_nsxpc_service(@"com.apple.callkit.callsourcehost",
-                        ck_src_host_iface, ck_source_server, ck_src_vendor_iface, NO);
+                        ck_src_host_iface, ck_source_server, ck_src_vendor_iface, kTrackCKProvider);
 
-    IDroidCallKitProbeServer* ck_ctrl_server = [IDroidCallKitProbeServer new];
-    ck_ctrl_server.tag = @"callcontrollerhost";
+    IDroidCallKitControllerServer* ck_ctrl_server = [IDroidCallKitControllerServer new];
     Protocol* ck_ctrl_host_proto = NSProtocolFromString(@"CXCallControllerHostProtocol");
     Protocol* ck_ctrl_vendor_proto = NSProtocolFromString(@"CXCallControllerVendorProtocol");
     ck_ctrl_server.serverProtocol = ck_ctrl_host_proto;
@@ -2065,12 +2628,16 @@ int main(void) {
     id ck_ctrl_host_iface = find_interface(ck_ctrl_host_proto, kCkCtrlHostCands, 2);
     id ck_ctrl_vendor_iface = find_interface(ck_ctrl_vendor_proto, kCkCtrlVendorCands, 2);
     start_nsxpc_service(@"com.apple.callkit.callcontrollerhost",
-                        ck_ctrl_host_iface, ck_ctrl_server, ck_ctrl_vendor_iface, NO);
+                        ck_ctrl_host_iface, ck_ctrl_server, ck_ctrl_vendor_iface, kTrackCKController);
 
-    IDroidCallKitProbeServer* voip_server = [IDroidCallKitProbeServer new];
-    voip_server.tag = @"callservices-voip";
+    IDroidVoIPServer* voip_server = [IDroidVoIPServer new];
+    Protocol* voip_host_proto = NSProtocolFromString(@"PKVoIPXPCServer");
+    Protocol* voip_client_proto = NSProtocolFromString(@"PKVoIPXPCClient");
+    voip_server.serverProtocol = voip_host_proto;
+    id voip_host_iface = find_interface(voip_host_proto, NULL, 0);
+    id voip_client_iface = find_interface(voip_client_proto, NULL, 0);
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.voip",
-                        nil, voip_server, nil, NO);
+                        voip_host_iface, voip_server, voip_client_iface, kTrackNone);
 
     pthread_t state_tid;
     int err = pthread_create(&state_tid, NULL, call_state_thread, NULL);
