@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build fwprep (fork)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [callkit-bridge, callkit-bridge-v0.13.0]
+    paths:
+      - 'tools/fwprep/**'
+      - 'scripts/build-fwprep.sh'
+      - '.github/workflows/build-fwprep-fork.yml'
+
+env:
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Install Android NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+      - name: Test ownJobs and callservices registration
+        run: |
+          cd tools/fwprep
+          CGO_ENABLED=1 ./with-apfs.sh test -v -run 'Test(CallservicesJob|EnsureOwnJobs|PruneKeepsOwnJobs|CellularJob|DaemonJob)' .
+      - name: Build Android arm64 fwprep
+        run: |
+          scripts/build-fwprep.sh android
+          file build/android/fwprep
+          ls -lh build/android/fwprep
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fwprep-arm64
+          path: build/android/fwprep
+          if-no-files-found: error

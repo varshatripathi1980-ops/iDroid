@@ -930,7 +930,7 @@ func callservicesJob() map[string]any {
 }
 
 // Bump whenever daemonJob, installerJob, locationJob, cellularJob, callservicesJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v4"
+const ownJobsStampVersion = "own-v5"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, daemonErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-daemon"))
@@ -1005,6 +1005,19 @@ func ownJobs(root string, lds map[string]any) bool {
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
+
+	// Register iDroid's callservicesd adapter whenever bundled, including alongside
+	// the unified idroid-daemon; call control stays inactive until Phone call bridge
+	// is enabled in Settings (--call-socket).
+	_, callErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-callservices"))
+	if callErr == nil {
+		job := callservicesJob()
+		changed = changed || !reflect.DeepEqual(lds[callservicesJobKey], job)
+		lds[callservicesJobKey] = job
+	} else if os.IsNotExist(callErr) && lds[callservicesJobKey] != nil {
+		delete(lds, callservicesJobKey)
+		changed = true
+	}
 
 	if _, daemonErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-daemon")); daemonErr == nil {
 		takeDnssd := services != nil
@@ -1085,17 +1098,6 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[cellularJobKey] = job
 	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
 		delete(lds, cellularJobKey)
-		changed = true
-	}
-	// Register iDroid's callservicesd adapter when bundled; call control stays inactive until
-	// the user enables Phone call bridge in Settings (--call-socket).
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-callservices"))
-	if err == nil {
-		job := callservicesJob()
-		changed = changed || !reflect.DeepEqual(lds[callservicesJobKey], job)
-		lds[callservicesJobKey] = job
-	} else if os.IsNotExist(err) && lds[callservicesJobKey] != nil {
-		delete(lds, callservicesJobKey)
 		changed = true
 	}
 	return changed

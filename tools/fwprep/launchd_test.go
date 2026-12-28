@@ -3972,6 +3972,34 @@ func TestCallservicesJob(t *testing.T) {
 	if _, ok := read()[callservicesJobKey]; ok {
 		t.Fatal("the callservices job stayed without its daemon")
 	}
+
+	// Unified idroid-daemon must not skip registering or removing idroid-callservices.
+	unified := filepath.Join(root, "usr/libexec/idroid-daemon")
+	if err := os.WriteFile(unified, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	lds := read()
+	if job := lds[daemonJobKey]; job == nil {
+		t.Fatal("idroid-daemon job missing")
+	}
+	if job := lds[callservicesJobKey]; !reflect.DeepEqual(job, callservicesJob()) {
+		t.Fatalf("callservices job missing alongside idroid-daemon: %#v", job)
+	}
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := read()[callservicesJobKey]; ok {
+		t.Fatal("the callservices job stayed without its daemon alongside idroid-daemon")
+	}
 }
 
 func TestEnsureMacDisplayOverride(t *testing.T) {
