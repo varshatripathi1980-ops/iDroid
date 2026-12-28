@@ -68,6 +68,8 @@ static const char kTelephonyUtilitiesPath[] =
     "/System/Library/PrivateFrameworks/TelephonyUtilities.framework/TelephonyUtilities";
 static const char kCallHistoryPath[] =
     "/System/Library/PrivateFrameworks/CallHistory.framework/CallHistory";
+static const char kCallKitPath[] =
+    "/System/Library/Frameworks/CallKit.framework/CallKit";
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE* g_log;
@@ -635,6 +637,140 @@ static void introspect_telephony_utilities(void) {
   dump_protocol_methods("TUCallCenterXPCClient");
   dump_protocol_methods("TURouteControllerActions");
 }
+
+static void introspect_callkit(void) {
+  void* handle = dlopen(kCallKitPath, RTLD_NOW);
+  audit_log("dlopen CallKit: %s%s", handle ? "ok" : "failed: ",
+            handle ? "" : (dlerror() ?: "unknown"));
+  if (!handle) return;
+  const char* classes[] = {
+    "CXProvider", "CXProviderConfiguration", "CXCallUpdate", "CXHandle",
+    "CXCallController", "CXCallObserver", "CXTransaction", "CXAction",
+    "CXCallAction", "CXStartCallAction", "CXAnswerCallAction", "CXEndCallAction",
+    "CXSetMutedCallAction", "CXSetHeldCallAction", "CXPlayDTMFCallAction",
+    "CXCallSource", "CXXPCCallSource", "CXCallControllerHostConnection",
+    "CXCall", "CXVoipPush", "CXAbstractProvider",
+  };
+  for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
+    Class c = NSClassFromString([NSString stringWithUTF8String:classes[i]]);
+    audit_log("ck class %s: %s", classes[i], c ? "present" : "missing");
+  }
+  dump_matching_class_methods("NSXPCInterface", "cx_");
+  const char* protos[] = {
+    "CXAbstractProviderHostProtocol",
+    "CXAbstractProviderVendorProtocol",
+    "CXProviderHostProtocol",
+    "CXProviderVendorProtocol",
+    "CXCallControllerHostProtocol",
+    "CXCallControllerVendorProtocol",
+    "CXCallSourceUpdates",
+    "CXCallSourceDelegate",
+    "CXVoipHostProtocol",
+    "CXVoipVendorProtocol",
+  };
+  for (size_t i = 0; i < sizeof(protos) / sizeof(protos[0]); ++i) {
+    dump_protocol_methods(protos[i]);
+  }
+  dump_matching_class_methods("CXProvider", "interface");
+  dump_matching_class_methods("CXCallController", "interface");
+  dump_matching_class_methods("CXCallSource", "interface");
+  dump_matching_class_methods("CXXPCCallSource", "interface");
+  void* pk = dlopen("/System/Library/Frameworks/PushKit.framework/PushKit", RTLD_NOW);
+  audit_log("dlopen PushKit: %s", pk ? "ok" : "missing");
+  if (pk) {
+    dump_protocol_methods("PKVoIPXPCServer");
+    dump_protocol_methods("PKVoIPXPCClient");
+  }
+}
+
+static NSString* redact_obj_summary(id obj) {
+  if (!obj) return @"nil";
+  if ([obj isKindOfClass:[NSUUID class]]) return [(NSUUID*)obj UUIDString];
+  if ([obj isKindOfClass:[NSNumber class]]) return [obj description];
+  if ([obj isKindOfClass:[NSDate class]]) return [obj description];
+  if ([obj isKindOfClass:[NSError class]]) {
+    NSError* e = (NSError*)obj;
+    return [NSString stringWithFormat:@"NSError(domain=%@ code=%ld)", e.domain ?: @"", (long)e.code];
+  }
+  if ([obj isKindOfClass:[NSString class]]) {
+    return [NSString stringWithFormat:@"NSString(len=%lu)", (unsigned long)[(NSString*)obj length]];
+  }
+  if ([obj isKindOfClass:[NSArray class]]) {
+    NSMutableArray* items = [NSMutableArray array];
+    for (id x in (NSArray*)obj) [items addObject:NSStringFromClass([x class]) ?: @"?"];
+    return [NSString stringWithFormat:@"NSArray(%@)", [items componentsJoinedByString:@","]];
+  }
+  if ([obj isKindOfClass:[NSDictionary class]]) {
+    return [NSString stringWithFormat:@"NSDictionary(count=%lu)", (unsigned long)[(NSDictionary*)obj count]];
+  }
+  if ([obj isKindOfClass:[NSSet class]]) {
+    return [NSString stringWithFormat:@"NSSet(count=%lu)", (unsigned long)[(NSSet*)obj count]];
+  }
+  NSString* cls = NSStringFromClass([obj class]) ?: @"?";
+  SEL actions_sel = sel_registerName("actions");
+  if ([obj respondsToSelector:actions_sel]) {
+    id acts = call_id_0(obj, "actions");
+    if ([acts isKindOfClass:[NSArray class]]) {
+      NSMutableArray* names = [NSMutableArray array];
+      for (id a in (NSArray*)acts) [names addObject:NSStringFromClass([a class]) ?: @"?"];
+      return [NSString stringWithFormat:@"%@(actions=[%@])", cls, [names componentsJoinedByString:@","]];
+    }
+  }
+  return cls;
+}
+
+static void log_ck_invocation(const char* tag, NSInvocation* inv) {
+  if (!take_log_slot()) return;
+  NSMethodSignature* sig = inv.methodSignature;
+  NSMutableString* details = [NSMutableString string];
+  for (NSUInteger i = 2; i < sig.numberOfArguments; ++i) {
+    const char* t = [sig getArgumentTypeAtIndex:i];
+    if (i > 2) [details appendString:@", "];
+    if (!t) { [details appendString:@"<null>"]; continue; }
+    if (t[0] == '@' && t[1] == '?') {
+      [details appendString:@"<block>"];
+    } else if (t[0] == '@') {
+      __unsafe_unretained id obj = nil;
+      [inv getArgument:&obj atIndex:i];
+      [details appendString:redact_obj_summary(obj)];
+    } else if (t[0] == 'B') {
+      BOOL b = NO;
+      [inv getArgument:&b atIndex:i];
+      [details appendFormat:@"BOOL(%d)", b ? 1 : 0];
+    } else if (t[0] == 'q' || t[0] == 'i' || t[0] == 'l' || t[0] == 'Q' || t[0] == 'I') {
+      long long v = 0;
+      [inv getArgument:&v atIndex:i];
+      [details appendFormat:@"%s(%lld)", t, v];
+    } else {
+      [details appendFormat:@"<%s>", t];
+    }
+  }
+  audit_log("%s sel=%s args=[%.1536s]", tag, sel_getName(inv.selector), details.UTF8String);
+}
+
+@interface IDroidCallKitProbeServer : NSObject
+@property(nonatomic, copy) NSString* tag;
+@property(nonatomic, assign) Protocol* serverProtocol;
+@end
+
+@implementation IDroidCallKitProbeServer
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if ([super respondsToSelector:aSelector]) return YES;
+  return self.serverProtocol && protocol_has_selector(self.serverProtocol, aSelector);
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)aSelector {
+  NSMethodSignature* sig = [super methodSignatureForSelector:aSelector];
+  if (sig) return sig;
+  return self.serverProtocol ? protocol_signature_for_selector(self.serverProtocol, aSelector) : nil;
+}
+
+- (void)forwardInvocation:(NSInvocation*)anInvocation {
+  log_ck_invocation(self.tag ? self.tag.UTF8String : "callkit", anInvocation);
+}
+
+@end
 
 static BOOL protocol_has_selector_depth(Protocol* proto, SEL sel, int depth) {
   if (!proto || !sel || depth > 8) return NO;
@@ -1895,6 +2031,45 @@ int main(void) {
 
     start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.callcapabilities",
                         caps_iface, caps_server, nil, NO);
+
+    introspect_callkit();
+
+    IDroidCallKitProbeServer* ck_source_server = [IDroidCallKitProbeServer new];
+    ck_source_server.tag = @"callsourcehost";
+    Protocol* ck_src_host_proto = NSProtocolFromString(@"CXProviderHostProtocol");
+    Protocol* ck_src_vendor_proto = NSProtocolFromString(@"CXProviderVendorProtocol");
+    ck_source_server.serverProtocol = ck_src_host_proto;
+    static const char* const kCkSrcHostCands[] = {
+      "NSXPCInterface", "cx_providerHostInterface",
+    };
+    static const char* const kCkSrcVendorCands[] = {
+      "NSXPCInterface", "cx_providerVendorInterface",
+    };
+    id ck_src_host_iface = find_interface(ck_src_host_proto, kCkSrcHostCands, 2);
+    id ck_src_vendor_iface = find_interface(ck_src_vendor_proto, kCkSrcVendorCands, 2);
+    start_nsxpc_service(@"com.apple.callkit.callsourcehost",
+                        ck_src_host_iface, ck_source_server, ck_src_vendor_iface, NO);
+
+    IDroidCallKitProbeServer* ck_ctrl_server = [IDroidCallKitProbeServer new];
+    ck_ctrl_server.tag = @"callcontrollerhost";
+    Protocol* ck_ctrl_host_proto = NSProtocolFromString(@"CXCallControllerHostProtocol");
+    Protocol* ck_ctrl_vendor_proto = NSProtocolFromString(@"CXCallControllerVendorProtocol");
+    ck_ctrl_server.serverProtocol = ck_ctrl_host_proto;
+    static const char* const kCkCtrlHostCands[] = {
+      "NSXPCInterface", "cx_callControllerHostInterface",
+    };
+    static const char* const kCkCtrlVendorCands[] = {
+      "NSXPCInterface", "cx_callControllerVendorInterface",
+    };
+    id ck_ctrl_host_iface = find_interface(ck_ctrl_host_proto, kCkCtrlHostCands, 2);
+    id ck_ctrl_vendor_iface = find_interface(ck_ctrl_vendor_proto, kCkCtrlVendorCands, 2);
+    start_nsxpc_service(@"com.apple.callkit.callcontrollerhost",
+                        ck_ctrl_host_iface, ck_ctrl_server, ck_ctrl_vendor_iface, NO);
+
+    IDroidCallKitProbeServer* voip_server = [IDroidCallKitProbeServer new];
+    voip_server.tag = @"callservices-voip";
+    start_nsxpc_service(@"com.apple.telephonyutilities.callservicesdaemon.voip",
+                        nil, voip_server, nil, NO);
 
     pthread_t state_tid;
     int err = pthread_create(&state_tid, NULL, call_state_thread, NULL);

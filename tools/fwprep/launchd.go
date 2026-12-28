@@ -920,6 +920,9 @@ func callservicesJob() map[string]any {
 			"com.apple.telephonyutilities.callservicesdaemon.callcapabilities":    true,
 			"com.apple.telephonyutilities.callservicesdaemon.callprovidermanager": true,
 			"com.apple.telephonyutilities.callservicesdaemon.callstatecontroller": true,
+			"com.apple.telephonyutilities.callservicesdaemon.voip":                true,
+			"com.apple.callkit.callsourcehost":                                    true,
+			"com.apple.callkit.callcontrollerhost":                                true,
 		},
 		"RunAtLoad":         true,
 		"KeepAlive":         map[string]any{"SuccessfulExit": false},
@@ -930,7 +933,7 @@ func callservicesJob() map[string]any {
 }
 
 // Bump whenever daemonJob, installerJob, locationJob, cellularJob, callservicesJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v5"
+const ownJobsStampVersion = "own-v6"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, daemonErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-daemon"))

@@ -4,7 +4,7 @@ name: Build CallServices (fork)
 on:
   workflow_dispatch:
   push:
-    branches: [callkit-bridge]
+    branches: [callkit-bridge, callkit-bridge-v0.13.0]
     paths:
       - 'guest/callservices/**'
       - '.github/workflows/build-callservices-fork.yml'
