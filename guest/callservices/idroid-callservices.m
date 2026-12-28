@@ -227,6 +227,7 @@ static void add_class_if_present(NSMutableSet* set, const char* name) {
 static void dump_protocol_methods(const char* name);
 static BOOL protocol_has_selector(Protocol* proto, SEL sel);
 static NSMethodSignature* protocol_signature_for_selector(Protocol* proto, SEL sel);
+static NSString* safe_desc(id obj);
 
 static void configure_client_interface(id iface) {
   if (!iface) return;
@@ -766,18 +767,29 @@ enum {
   kTrackCKController = 3,
 };
 
-static void ck_track_add(NSMutableDictionary<NSNumber*, NSMutableArray*>** map_ptr,
-                         int pid, id conn) {
+static void ck_track_add(int kind, int pid, id conn) {
   if (pid <= 0 || !conn) return;
   NSNumber* key = @(pid);
   pthread_mutex_lock(&g_ck_lock);
-  if (!*map_ptr) *map_ptr = [NSMutableDictionary new];
-  NSMutableArray* list = (*map_ptr)[key];
-  if (!list) {
-    list = [NSMutableArray new];
-    (*map_ptr)[key] = list;
+  if (kind == kTrackCKProvider) {
+    if (!g_ck_provider_conns) g_ck_provider_conns = [NSMutableDictionary new];
+    NSMutableArray* list = g_ck_provider_conns[key];
+    if (!list) {
+      list = [NSMutableArray new];
+      g_ck_provider_conns[key] = list;
+    }
+    [list removeObject:conn];
+    [list addObject:conn];
+  } else if (kind == kTrackCKController) {
+    if (!g_ck_ctrl_conns) g_ck_ctrl_conns = [NSMutableDictionary new];
+    NSMutableArray* list = g_ck_ctrl_conns[key];
+    if (!list) {
+      list = [NSMutableArray new];
+      g_ck_ctrl_conns[key] = list;
+    }
+    [list removeObject:conn];
+    [list addObject:conn];
   }
-  [list addObject:conn];
   pthread_mutex_unlock(&g_ck_lock);
 }
 
@@ -2437,9 +2449,9 @@ static id build_call_capabilities_state(void) {
       [g_server_connections addObject:conn];
       pthread_mutex_unlock(&g_state_lock);
     } else if (track == kTrackCKProvider) {
-      ck_track_add(&g_ck_provider_conns, pid, conn);
+      ck_track_add(kTrackCKProvider, pid, conn);
     } else if (track == kTrackCKController) {
-      ck_track_add(&g_ck_ctrl_conns, pid, conn);
+      ck_track_add(kTrackCKController, pid, conn);
     }
     NSString* svc = self.serviceName;
     void* conn_ptr = (__bridge void*)conn;
